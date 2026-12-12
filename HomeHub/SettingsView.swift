@@ -16,6 +16,15 @@ struct SettingsView: View {
                         Button("重新检测") { Task { await store.checkStatus() } }
                     }
                 }
+                Section("剪贴板自动同步") {
+                    Toggle("打开 App 自动同步剪贴板", isOn: $store.clipAutoSync)
+                    Text(store.clipSyncStatus)
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Button("立即同步一次") { store.clipboardForeground() }
+                        .disabled(!store.clipAutoSync)
+                    Text("iOS 不允许后台读写剪贴板：手机复制后打开本 App 自动发到电脑，电脑复制后打开本 App 自动写入手机，前台期间实时同步。想要真后台同步请用安卓机。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
                 Section("中枢地址") {
                     TextField("如 192.168.1.10:8765 或 Tailscale 地址", text: $store.address)
                         .keyboardType(.URL)

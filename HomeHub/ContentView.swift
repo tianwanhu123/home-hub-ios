@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ContentView: View {
     @EnvironmentObject var store: HubStore
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         Group {
@@ -34,7 +35,18 @@ struct ContentView: View {
             }
         }
         .animation(.easeInOut(duration: 0.25), value: store.toast)
-        .task { await store.checkStatus() }
+        .task {
+            await store.checkStatus()
+            store.clipboardForeground()
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                Task { await store.checkStatus() }
+                store.clipboardForeground()
+            } else if phase == .background {
+                store.clipboardBackground()
+            }
+        }
     }
 }
 

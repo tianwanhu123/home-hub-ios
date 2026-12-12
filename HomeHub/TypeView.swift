@@ -74,6 +74,37 @@ struct TypeView: View {
 
                     Divider()
 
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("剪贴板自动同步").font(.headline)
+                            Spacer()
+                            Toggle("", isOn: $store.clipAutoSync).labelsHidden()
+                        }
+                        Text(store.clipSyncStatus)
+                            .font(.subheadline).foregroundStyle(.secondary)
+                        Text("打开 App 即自动同步，不用点按钮。下面的手动拉取只是兜底。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                        ForEach(store.clipHistory.prefix(5)) { entry in
+                            Button {
+                                store.adoptClipboardText(entry.text)
+                                store.showToast("已复制到手机")
+                            } label: {
+                                HStack {
+                                    Text(entry.text)
+                                        .font(.subheadline)
+                                        .lineLimit(1)
+                                        .foregroundStyle(.primary)
+                                    Spacer()
+                                    Image(systemName: "doc.on.doc")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(10)
+                                .background(Color(.secondarySystemBackground),
+                                            in: RoundedRectangle(cornerRadius: 12))
+                            }
+                        }
+                    }
+
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
                             Text("电脑剪贴板").font(.headline)
