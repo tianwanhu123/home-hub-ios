@@ -94,7 +94,7 @@ struct PairView: View {
                         busy = true; error = nil
                         Task {
                             do { try await store.pair(code: code.trimmingCharacters(in: .whitespaces)) }
-                            catch { error = error.localizedDescription }
+                            catch let e { error = e.localizedDescription }
                             busy = false
                         }
                     } label: {
