@@ -1,23 +1,34 @@
 import SwiftUI
 
+enum HubTab {
+    case type, files, touch, tv, settings
+}
+
 struct ContentView: View {
     @EnvironmentObject var store: HubStore
     @Environment(\.scenePhase) private var scenePhase
+    // 打字是核心需求，默认打开打字页
+    @State private var selectedTab: HubTab = .type
 
     var body: some View {
         Group {
             if store.isPaired {
-                TabView {
-                    FilesView()
-                        .tabItem { Label("共享", systemImage: "folder.fill") }
+                TabView(selection: $selectedTab) {
                     TypeView()
                         .tabItem { Label("打字", systemImage: "keyboard.fill") }
+                        .tag(HubTab.type)
+                    FilesView()
+                        .tabItem { Label("共享", systemImage: "folder.fill") }
+                        .tag(HubTab.files)
                     TouchView()
                         .tabItem { Label("触控", systemImage: "hand.tap.fill") }
+                        .tag(HubTab.touch)
                     TVView()
                         .tabItem { Label("电视", systemImage: "tv.fill") }
+                        .tag(HubTab.tv)
                     SettingsView()
                         .tabItem { Label("设置", systemImage: "gearshape.fill") }
+                        .tag(HubTab.settings)
                 }
             } else {
                 PairView()

@@ -108,6 +108,24 @@ func clipboardFromLabel(_ from: String?) -> String {
     return from.count > 18 ? String(from.prefix(18)) + "…" : from
 }
 
+/// 快捷短语（GET /api/phrases，服务端 phrases.json）
+struct PhraseItem: Identifiable, Decodable {
+    var id: Int
+    var text: String
+}
+
+struct PhrasesResponse: Decodable {
+    var ok: Bool?
+    var items: [PhraseItem]
+}
+
+/// 打字通道状态（GET /api/text/state，延迟徽标测 RTT 用）
+struct TextStateResponse: Decodable {
+    var ok: Bool?
+    var connected: Bool?
+    var server_time: Double?
+}
+
 struct MediaItem: Identifiable, Decodable {
     var name: String
     var path: String
@@ -319,9 +337,60 @@ final class HubStore: ObservableObject {
     }
 
     // MARK: 打字 / 剪贴板 / 触控
-    func sendText(_ text: String) async throws {
-        _ = try await send(try request("/api/text", method: "POST",
-                                       body: jsonBody(["text": text])), as: PairResponse.self)
+
+    // 打字 seq：服务端按设备名记最大 seq 并丢弃旧 seq（ops 与 send 共用
+    // 同一计数空间），所以必须跨 App 重启单调递增。用当前 epoch 毫秒打底
+    // （重装/清数据也不会倒退），同毫秒内靠计数递增，持久化兜底时钟回拨。
+    @AppStorage("hub_text_seq") var textSeqStored: Int = 0
+    private var textSeqCounter = 0
+
+    func nextTextSeq() -> Int {
+        let nowMs = Int(Date().timeIntervalSince1970 * 1000)
+        let next = max(textSeqCounter, textSeqStored, nowMs) + 1
+        textSeqCounter = next
+        textSeqStored = next
+        return next
+    }
+
+    /// 实时增量：先退格 backspaces 次，再注入 insert（POST /api/text/ops）
+    func sendTextOps(seq: Int, backspaces: Int, insert: String) async throws {
+        var req = try request("/api/text/ops", method: "POST",
+                              body: jsonBody(["seq": seq, "backspaces": backspaces,
+                                              "insert": insert]))
+        req.timeoutInterval = 5
+        _ = try await send(req, as: PairResponse.self)
+    }
+
+    /// 整段发送（POST /api/text/send；>200 字服务端走剪贴板粘贴并恢复原剪贴板）
+    func sendWholeText(seq: Int, text: String, enter: Bool) async throws {
+        var req = try request("/api/text/send", method: "POST",
+                              body: jsonBody(["seq": seq, "text": text, "enter": enter]))
+        req.timeoutInterval = 10
+        _ = try await send(req, as: PairResponse.self)
+    }
+
+    /// 快捷键/方向键（POST /api/text/key，key 如 "ctrl+c"、"alt+tab"、"left"）
+    func sendTextKey(_ key: String) async throws {
+        var req = try request("/api/text/key", method: "POST",
+                              body: jsonBody(["key": key]))
+        req.timeoutInterval = 5
+        _ = try await send(req, as: PairResponse.self)
+    }
+
+    /// 测打字通道 RTT（毫秒），失败抛错
+    func measureTextLatency() async throws -> Int {
+        var req = try request("/api/text/state")
+        req.timeoutInterval = 5
+        let start = Date()
+        _ = try await send(req, as: TextStateResponse.self)
+        return Int(Date().timeIntervalSince(start) * 1000)
+    }
+
+    /// 快捷短语列表（GET /api/phrases）
+    func fetchPhrases() async throws -> [PhraseItem] {
+        let r: PhrasesResponse = try await send(try request("/api/phrases"),
+                                                as: PhrasesResponse.self)
+        return r.items
     }
 
     func sendClipboard(_ text: String) async throws {
