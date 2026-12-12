@@ -1,0 +1,105 @@
+import SwiftUI
+
+struct ContentView: View {
+    @EnvironmentObject var store: HubStore
+
+    var body: some View {
+        Group {
+            if store.isPaired {
+                TabView {
+                    FilesView()
+                        .tabItem { Label("共享", systemImage: "folder.fill") }
+                    TypeView()
+                        .tabItem { Label("打字", systemImage: "keyboard.fill") }
+                    TouchView()
+                        .tabItem { Label("触控", systemImage: "hand.tap.fill") }
+                    TVView()
+                        .tabItem { Label("电视", systemImage: "tv.fill") }
+                    SettingsView()
+                        .tabItem { Label("设置", systemImage: "gearshape.fill") }
+                }
+            } else {
+                PairView()
+            }
+        }
+        .overlay(alignment: .top) {
+            if let toast = store.toast {
+                Text(toast)
+                    .font(.subheadline.weight(.medium))
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .shadow(radius: 8, y: 2)
+                    .padding(.top, 8)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.25), value: store.toast)
+        .task { await store.checkStatus() }
+    }
+}
+
+struct PairView: View {
+    @EnvironmentObject var store: HubStore
+    @State private var code = ""
+    @State private var busy = false
+    @State private var error: String? = nil
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 20) {
+                    Image(systemName: "house.fill")
+                        .font(.system(size: 56))
+                        .foregroundStyle(.tint)
+                        .padding(.top, 40)
+                    Text("家庭中枢")
+                        .font(.largeTitle.bold())
+                    Text("回到家，连上共享。\n填中枢地址和配对码，一次配对，以后自动连。")
+                        .multilineTextAlignment(.center)
+                        .foregroundStyle(.secondary)
+
+                    VStack(spacing: 14) {
+                        TextField("中枢地址，如 192.168.1.10:8765", text: $store.address)
+                            .textFieldStyle(.roundedBorder)
+                            .keyboardType(.URL)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                        TextField("设备名称", text: $store.deviceName)
+                            .textFieldStyle(.roundedBorder)
+                        TextField("6 位配对码（中枢启动时显示）", text: $code)
+                            .textFieldStyle(.roundedBorder)
+                            .keyboardType(.numberPad)
+                    }
+                    .padding(18)
+                    .background(Color(.secondarySystemBackground),
+                                in: RoundedRectangle(cornerRadius: 18))
+
+                    if let error = error {
+                        Text(error).foregroundStyle(.red).font(.subheadline)
+                    }
+
+                    Button {
+                        busy = true; error = nil
+                        Task {
+                            do { try await store.pair(code: code.trimmingCharacters(in: .whitespaces)) }
+                            catch { error = error.localizedDescription }
+                            busy = false
+                        }
+                    } label: {
+                        if busy { ProgressView().frame(maxWidth: .infinity) }
+                        else { Text("配对连接").frame(maxWidth: .infinity) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .disabled(busy || store.address.isEmpty || code.isEmpty)
+
+                    Text("地址可以填家里局域网 IP，也可以填 Tailscale 地址，出门在外也能连。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .padding(24)
+            }
+        }
+    }
+}
