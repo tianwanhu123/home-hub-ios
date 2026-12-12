@@ -37,12 +37,75 @@ struct ClipboardPostResponse: Decodable {
     var system_clipboard: Bool?
 }
 
-struct ClipboardEntry: Identifiable {
+/// 服务端持久化剪贴板历史的一条（v1.3 接口契约，updated_at 为 unix 秒数字）
+struct ClipboardEntry: Identifiable, Decodable {
+    var seq: Int
     var text: String
     var from: String?
+    var updated_at: Double?
+    var updated_at_str: String?
+    var id: Int { seq }
+
+    var timeText: String {
+        if let s = updated_at_str, !s.isEmpty { return s }
+        guard let ts = updated_at, ts > 0 else { return "" }
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm"
+        return f.string(from: Date(timeIntervalSince1970: ts))
+    }
+
+    var fromLabel: String { clipboardFromLabel(from) }
+}
+
+struct ClipboardHistoryResponse: Decodable {
+    var ok: Bool?
     var seq: Int?
-    var updatedAt: String?
-    var id: String { "\(seq ?? 0)-\(text.hashValue)" }
+    var count: Int          // 筛选后总数
+    var total: Int          // 全部历史总数
+    var offset: Int
+    var limit: Int
+    var has_more: Bool
+    var items: [ClipboardEntry]  // 最新在前
+}
+
+struct ClipboardSource: Identifiable, Decodable {
+    var from: String
+    var count: Int
+    var id: String { from }
+    var label: String { clipboardFromLabel(from) }
+}
+
+struct ClipboardSourcesResponse: Decodable {
+    var ok: Bool?
+    var sources: [ClipboardSource]
+}
+
+struct ClipboardRestoreResponse: Decodable {
+    var ok: Bool?
+    var seq: Int?
+    var text: String?
+    var from: String?
+    var updated_at: Double?
+    var updated_at_str: String?
+    var system_clipboard: Bool?
+}
+
+struct ClipboardCountResponse: Decodable {
+    var ok: Bool?
+    var count: Int
+}
+
+/// 来源标识转中文显示（原始值仍用于筛选参数）
+func clipboardFromLabel(_ from: String?) -> String {
+    guard let from, !from.isEmpty else { return "未知来源" }
+    let lower = from.lowercased()
+    if lower.hasPrefix("ios") { return "iPhone" }
+    if lower.hasPrefix("android") { return "安卓" }
+    if lower == "pc" || lower.hasPrefix("pc:") || lower.hasPrefix("pc-")
+        || lower.contains("windows") || lower.contains("computer")
+        || lower.contains("desktop") || lower.hasPrefix("host") { return "电脑" }
+    if lower.contains("web") { return "网页" }
+    return from.count > 18 ? String(from.prefix(18)) + "…" : from
 }
 
 struct MediaItem: Identifiable, Decodable {
@@ -109,7 +172,20 @@ final class HubStore: ObservableObject {
     @AppStorage("hub_clip_device_id") var clipDeviceId: String = ""
     @AppStorage("hub_clip_change_count") var clipSeenChangeCount: Int = -1
     @Published var clipSyncStatus = "剪贴板自动同步待开启"
+    // 服务端持久历史（分页，每页 50 条，最新在前）
+    static let clipHistoryPageSize = 50
     @Published var clipHistory: [ClipboardEntry] = []
+    @Published var clipHistoryCount = 0        // 当前筛选下总数
+    @Published var clipHistoryTotal = 0        // 全部历史总数
+    @Published var clipHistoryHasMore = false
+    @Published var clipHistoryLoading = false
+    @Published var clipHistoryError: String? = nil
+    @Published var clipHistoryQuery = ""
+    @Published var clipHistoryFrom: String? = nil   // nil = 全部来源
+    @Published var clipSources: [ClipboardSource] = []
+    var clipHistoryNextOffset = 0
+    var clipHistoryGeneration = 0   // 筛选变化时作废在途分页请求
+    var clipHistoryBrowsing = false // 历史页打开期间，自动同步不打断分页浏览
     var clipPollTask: Task<Void, Never>? = nil
     var clipWatchTask: Task<Void, Never>? = nil
     var clipLastText = ""
@@ -462,29 +538,139 @@ extension HubStore {
         Task { await refreshClipHistory() }
     }
 
-    /// 最近 20 条同步记录；服务端返回形状做容错解析，拿不到就静默
+    // MARK: 剪贴板历史（服务端持久化，默认存 10000 条，关机不丢）
+
+    private func queryEncode(_ s: String) -> String {
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&=+?#")
+        return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
+    }
+
+    private func fetchClipHistoryPage(offset: Int) async throws -> ClipboardHistoryResponse {
+        var path = "/api/clipboard/history?offset=\(offset)&limit=\(Self.clipHistoryPageSize)"
+        let q = clipHistoryQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !q.isEmpty { path += "&q=\(queryEncode(q))" }
+        if let from = clipHistoryFrom, !from.isEmpty { path += "&from=\(queryEncode(from))" }
+        return try await send(try request(path), as: ClipboardHistoryResponse.self)
+    }
+
+    /// 自动同步后刷新预览；正在翻历史页时不打断（下拉刷新手动更新）
     func refreshClipHistory() async {
-        guard isPaired, let req = try? request("/api/clipboard/history"),
-              let (data, resp) = try? await URLSession.shared.data(for: req),
-              (resp as? HTTPURLResponse)?.statusCode == 200,
-              let obj = try? JSONSerialization.jsonObject(with: data) else { return }
-        let rows: [[String: Any]]
-        if let arr = obj as? [[String: Any]] {
-            rows = arr
-        } else if let dict = obj as? [String: Any] {
-            rows = (dict["items"] as? [[String: Any]])
-                ?? (dict["history"] as? [[String: Any]])
-                ?? (dict["list"] as? [[String: Any]]) ?? []
-        } else { return }
-        clipHistory = Array(rows.compactMap { row in
-            guard let text = row["text"] as? String, !text.isEmpty else { return nil }
-            return ClipboardEntry(
-                text: text,
-                from: row["from"] as? String,
-                seq: (row["seq"] as? NSNumber)?.intValue,
-                updatedAt: (row["updated_at"] as? String)
-                    ?? (row["updated_at"] as? NSNumber).map { "\($0)" })
-        }.prefix(20))
+        guard !clipHistoryBrowsing else { return }
+        await reloadClipHistory()
+    }
+
+    /// 按当前搜索/来源筛选从第一页重新拉
+    func reloadClipHistory() async {
+        guard isPaired else { return }
+        clipHistoryGeneration += 1
+        let gen = clipHistoryGeneration
+        clipHistoryLoading = true
+        clipHistoryError = nil
+        do {
+            let r = try await fetchClipHistoryPage(offset: 0)
+            guard gen == clipHistoryGeneration else { return }
+            clipHistory = r.items
+            clipHistoryCount = r.count
+            clipHistoryTotal = r.total
+            clipHistoryHasMore = r.has_more
+            clipHistoryNextOffset = r.items.count
+        } catch {
+            if gen == clipHistoryGeneration { clipHistoryError = error.localizedDescription }
+        }
+        if gen == clipHistoryGeneration { clipHistoryLoading = false }
+    }
+
+    /// 滑到底加载下一页
+    func loadMoreClipHistory() async {
+        guard isPaired, clipHistoryHasMore, !clipHistoryLoading else { return }
+        let gen = clipHistoryGeneration
+        clipHistoryLoading = true
+        do {
+            let r = try await fetchClipHistoryPage(offset: clipHistoryNextOffset)
+            guard gen == clipHistoryGeneration else { return }
+            let known = Set(clipHistory.map(\.seq))
+            clipHistory.append(contentsOf: r.items.filter { !known.contains($0.seq) })
+            clipHistoryCount = r.count
+            clipHistoryTotal = r.total
+            clipHistoryHasMore = r.has_more
+            clipHistoryNextOffset += r.items.count
+            clipHistoryError = nil
+        } catch {
+            if gen == clipHistoryGeneration { clipHistoryError = error.localizedDescription }
+        }
+        if gen == clipHistoryGeneration { clipHistoryLoading = false }
+    }
+
+    /// 来源筛选列表（失败静默，筛选菜单只剩「全部」）
+    func loadClipSources() async {
+        guard isPaired else { return }
+        do {
+            let r: ClipboardSourcesResponse = try await send(
+                try request("/api/clipboard/history/sources"),
+                as: ClipboardSourcesResponse.self)
+            clipSources = r.sources
+        } catch { /* 静默 */ }
+    }
+
+    /// 点历史一条：复制到手机（防回环）+ restore 同步电脑当前剪贴板
+    func restoreClipHistory(_ entry: ClipboardEntry) async throws {
+        adoptClipboardText(entry.text)
+        let r: ClipboardRestoreResponse = try await send(
+            try request("/api/clipboard/restore", method: "POST",
+                        body: jsonBody(["seq": entry.seq])),
+            as: ClipboardRestoreResponse.self)
+        if let text = r.text, !text.isEmpty, text != entry.text {
+            adoptClipboardText(text)
+        }
+        if let seq = r.seq, seq > clipSeq { clipSeq = seq }
+        clipSyncStatus = "历史已恢复到电脑剪贴板 · \(clipTime())"
+    }
+
+    func restoreClipHistoryWithToast(_ entry: ClipboardEntry) async {
+        do {
+            try await restoreClipHistory(entry)
+            showToast("已复制到手机，并同步到电脑")
+        } catch {
+            showToast("已复制到手机，同步电脑失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// 滑动删除单条（先本地移除，失败重新拉取对齐）
+    func deleteClipHistory(_ entry: ClipboardEntry) async throws {
+        clipHistory.removeAll { $0.seq == entry.seq }
+        clipHistoryCount = max(0, clipHistoryCount - 1)
+        clipHistoryTotal = max(0, clipHistoryTotal - 1)
+        if clipHistoryNextOffset > 0 { clipHistoryNextOffset -= 1 }
+        do {
+            let r: ClipboardCountResponse = try await send(
+                try request("/api/clipboard/history/delete", method: "POST",
+                            body: jsonBody(["seq": entry.seq])),
+                as: ClipboardCountResponse.self)
+            clipHistoryTotal = r.count
+            if clipHistoryQuery.isEmpty && clipHistoryFrom == nil {
+                clipHistoryCount = r.count
+            }
+        } catch {
+            await reloadClipHistory()
+            throw error
+        }
+        await loadClipSources()
+    }
+
+    /// 清空全部历史
+    func clearClipHistory() async throws {
+        let r: ClipboardCountResponse = try await send(
+            try request("/api/clipboard/history/clear", method: "POST",
+                        body: jsonBody([String: Any]())),
+            as: ClipboardCountResponse.self)
+        clipHistory = []
+        clipHistoryCount = 0
+        clipHistoryTotal = r.count
+        clipHistoryHasMore = false
+        clipHistoryNextOffset = 0
+        clipHistoryError = nil
+        await loadClipSources()
     }
 }
 
