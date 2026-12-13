@@ -2,9 +2,10 @@ import SwiftUI
 
 // MARK: - 设置（主列表紧凑，配置进二级页）
 //
-// 主页只留：连接状态、中枢连接（二级：局域网/外网地址）、
-// 剪贴板（二级：自动同步开关+内容列表，复用 ClipboardView）、
-// 重新配对、解除配对、关于。剪贴板不占底部 Tab。
+// 主页只留：连接状态、外网（内置 Tailscale 登录状态）、
+// 中枢连接（二级：局域网地址/线路切换）、剪贴板（二级：自动同步
+// 开关+内容列表，复用 ClipboardView）、重新配对、关于。
+// 剪贴板不占底部 Tab。
 
 struct SettingsView: View {
     @EnvironmentObject var store: HubStore
@@ -41,6 +42,10 @@ struct SettingsView: View {
                     }
                 }
 
+                Section("外网（Tailscale）") {
+                    TailscaleLoginView()
+                }
+
                 Section("重新配对") {
                     HStack(spacing: 10) {
                         TextField("6 位配对码", text: $code)
@@ -63,9 +68,11 @@ struct SettingsView: View {
                     }
                 }
 
-                Section {
-                    Button(role: .destructive) { store.unpair() } label: {
-                        Text("解除配对")
+                if !store.session.isEmpty {
+                    Section {
+                        Button(role: .destructive) { store.unpair() } label: {
+                            Text("解除配对")
+                        }
                     }
                 }
 
@@ -96,7 +103,7 @@ struct SettingsView: View {
     }
 }
 
-// MARK: - 二级页：中枢连接（局域网 / 外网地址）
+// MARK: - 二级页：中枢连接（局域网地址 / 线路切换）
 
 struct HubConnectionSettingsView: View {
     @EnvironmentObject var store: HubStore
@@ -132,13 +139,14 @@ struct HubConnectionSettingsView: View {
                 }
             }
 
-            Section("地址（两个都保存，自动切换）") {
+            Section("地址（自动切换，不用管）") {
                 addressField(title: "局域网地址（家里）",
                              placeholder: "如 192.168.1.10:8765",
                              text: $store.address)
-                addressField(title: "外网地址（出门，Tailscale）",
-                             placeholder: "如 100.64.0.1:8765 或 xxx.ts.net:8765",
-                             text: $store.remoteAddress)
+                LabeledContent("外网地址") {
+                    Text("自动（Tailscale）")
+                        .foregroundStyle(.secondary)
+                }
                 HStack(spacing: 10) {
                     endpointButton(.lan, title: "用局域网")
                     endpointButton(.remote, title: "用外网")
@@ -160,7 +168,7 @@ struct HubConnectionSettingsView: View {
             }
 
             Section {
-                Text("在家自动走局域网，出门连不上局域网会自动切到外网地址（手机要开着 Tailscale），回到家也会自动切回来。电脑局域网 IP 变了不用记：两个都连不上时会自动在局域网里查找，找到后用原来的配对直接重连。")
+                Text("在家自动优先走局域网，出门连不上局域网会自动切到外网（内置 Tailscale，登录一次就行），回到家也会自动切回来。外网地址不用填。电脑局域网 IP 变了不用记：两个都连不上时会自动在局域网里查找，找到后用原来的配对直接重连。")
                     .font(.footnote).foregroundStyle(.secondary)
             }
         }
@@ -198,3 +206,73 @@ struct HubConnectionSettingsView: View {
     }
 }
 
+
+// MARK: - 外网登录（内置 Tailscale，设置页外网区 + 首次页共用）
+//
+// 未登录显示登录按钮：Safari 打开 login_url，登录和电脑端同一个
+// Tailscale 账号，登完切回本 App 自动变已登录。已登录显示状态和
+// 家里中枢在不在。登录状态存本机，登一次长期有效，不用退出。
+
+struct TailscaleLoginView: View {
+    /// 首次页卡片里用大按钮；设置页 Form 里用默认行样式
+    var boxed = false
+    @EnvironmentObject var store: HubStore
+    @ObservedObject private var tailscale = TailscaleBridge.shared
+
+    var body: some View {
+        let status = tailscale.status
+        HStack(spacing: 8) {
+            Circle().fill(status.isRunning ? .green : .orange)
+                .frame(width: 9, height: 9)
+            Text(tailscale.statusLine).font(.subheadline)
+            Spacer()
+            if !status.isRunning {
+                Button("重新检测") {
+                    tailscale.refresh()
+                    Task { await store.checkStatus() }
+                }
+                .font(.subheadline)
+            }
+        }
+        if status.isRunning {
+            if let peer = status.homeHubPeer {
+                LabeledContent("家里中枢") {
+                    Text(peer.online ? "在线" : "离线（电脑没开机或没登录）")
+                        .foregroundStyle(peer.online ? .green : .orange)
+                }
+            } else {
+                Text("还没找到家里中枢：确认电脑端已启动并登录同一个 Tailscale 账号。")
+                    .font(.footnote).foregroundStyle(.orange)
+            }
+            Text("出门自动走外网连回家，地址不用填。在家仍优先走局域网。")
+                .font(.footnote).foregroundStyle(.secondary)
+        } else if status.needsLogin {
+            Button {
+                tailscale.openLogin()
+            } label: {
+                if status.loginURL == nil {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("正在准备登录链接…")
+                    }
+                    .frame(maxWidth: .infinity)
+                } else {
+                    Label("登录 Tailscale", systemImage: "person.crop.circle.badge.checkmark")
+                        .frame(maxWidth: .infinity)
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(boxed ? .large : .regular)
+            .disabled(status.loginURL == nil)
+            Text("点按钮在 Safari 里登录和电脑端同一个 Tailscale 账号，登完回到本 App 就自动连上。只需登一次。")
+                .font(.footnote).foregroundStyle(.secondary)
+        } else {
+            if let proxyError = tailscale.proxyError {
+                Text("外网代理启动失败：\(proxyError)")
+                    .font(.footnote).foregroundStyle(.red)
+            }
+            Text("外网正在启动，稍等几秒；一直不行就点重新检测。")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+}

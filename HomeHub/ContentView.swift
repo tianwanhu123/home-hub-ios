@@ -39,6 +39,7 @@ enum HubTab {
 
 struct ContentView: View {
     @EnvironmentObject var store: HubStore
+    @ObservedObject private var tailscale = TailscaleBridge.shared
     @Environment(\.scenePhase) private var scenePhase
     // 默认落共享页（首页）；打字统一进远程页底部打字栏，不再有单独打字页
     @State private var selectedTab: HubTab = .files
@@ -80,11 +81,17 @@ struct ContentView: View {
         }
         .animation(.easeInOut(duration: 0.25), value: store.toast)
         .task {
+            tailscale.startIfNeeded()
             await store.checkStatus()
             store.clipboardForeground()
         }
+        .onChange(of: tailscale.isRunning) { running in
+            // Tailscale 刚登录成功：立刻检测，外网线路马上可用
+            if running { Task { await store.checkStatus() } }
+        }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
+                tailscale.refresh()
                 Task { await store.checkStatus() }
                 store.clipboardForeground()
             } else if phase == .background {
@@ -110,12 +117,24 @@ struct PairView: View {
                         .padding(.top, 40)
                     Text("家庭中枢")
                         .font(.largeTitle.bold())
-                    Text("回到家，连上共享。\n点自动查找找到中枢，再填配对码，一次配对，以后自动连。")
+                    Text("回到家，连上共享。\n登录 Tailscale + 配对一次就能连；\n在家自动走局域网，出门自动走外网。")
                         .multilineTextAlignment(.center)
                         .foregroundStyle(.secondary)
 
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("外网登录（Tailscale）").font(.headline)
+                        TailscaleLoginView(boxed: true)
+                    }
+                    .padding(18)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(.secondarySystemBackground),
+                                in: RoundedRectangle(cornerRadius: 18))
+
+                    Text("配对连接（只需一次）")
+                        .font(.subheadline).foregroundStyle(.secondary)
+
                     VStack(spacing: 14) {
-                        TextField("中枢地址，如 192.168.1.10:8765", text: $store.address)
+                        TextField("局域网地址（可选，如 192.168.1.10:8765）", text: $store.address)
                             .textFieldStyle(.roundedBorder)
                             .keyboardType(.URL)
                             .autocorrectionDisabled()
@@ -172,9 +191,9 @@ struct PairView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
-                    .disabled(busy || store.address.isEmpty || code.isEmpty)
+                    .disabled(busy || code.isEmpty)
 
-                    Text("地址可以填家里局域网 IP，也可以填 Tailscale 地址，出门在外也能连。")
+                    Text("配对码在电脑中枢上看。在家走局域网配对，在外面登录 Tailscale 后走外网也能配对；局域网地址不填也能配（自动查找或走外网）。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)

@@ -580,6 +580,7 @@ struct RemoteView: View {
     /// 侧边栏「退出远程」回共享页/首页（远程页隐藏 Tab 栏，靠它离开）
     var onExit: () -> Void = {}
     @EnvironmentObject var store: HubStore
+    @ObservedObject private var tailscale = TailscaleBridge.shared
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var stream = RemoteStream()
     @StateObject private var ops = RemoteOpQueue()
@@ -694,6 +695,10 @@ struct RemoteView: View {
             .onChange(of: store.session) { _ in
                 // 在设置里重新配对后回来/会话变化：立刻用新会话重连
                 if store.isPaired { userStopped = false; startStream() }
+            }
+            .onChange(of: tailscale.isRunning) { running in
+                // Tailscale 刚登录成功：外网线路通了，立刻重连
+                if running, store.isPaired { userStopped = false; startStream() }
             }
             .onChange(of: isLandscape) { landscape in
                 if landscape, !typeEngine.composing, typeEngine.text.isEmpty {
@@ -1010,7 +1015,7 @@ struct RemoteView: View {
                             .font(.system(size: 40))
                             .foregroundStyle(stream.errorText == nil ? Color.gray : Color.orange)
                         if !store.isPaired {
-                            Text("还没配对：去「设置」填中枢地址和配对码")
+                            Text("还没登录：去「设置」登录账号，或填中枢地址和配对码")
                                 .font(.subheadline).foregroundStyle(.gray)
                                 .multilineTextAlignment(.center)
                         } else if let error = stream.errorText {

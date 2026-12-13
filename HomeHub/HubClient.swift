@@ -270,8 +270,10 @@ struct ScreenFrameFailure: LocalizedError {
 
 // MARK: - 中枢客户端
 
-/// 中枢的两个入口：家里走局域网，出门走外网（Tailscale IP/域名）。
-/// 两个地址都保存，连接失败自动切到另一个（见 checkStatus / dataWithFailover）。
+/// 中枢的两个入口：家里走局域网，出门走外网（内置 Tailscale，
+/// 本机 127.0.0.1:18765 代理到家里电脑，不用填地址）。
+/// 状态检测先试局域网、不通自动切外网，回家后检测时又会先探
+/// 局域网自动切回来（见 checkStatus / dataWithFailover）。
 enum HubEndpoint: String {
     case lan, remote
     var label: String { self == .lan ? "局域网" : "外网" }
@@ -282,14 +284,16 @@ enum HubEndpoint: String {
 final class HubStore: ObservableObject {
     /// 局域网地址（自动发现找到的中枢也写这里，保持旧 key 兼容已保存的地址）
     @AppStorage("hub_address") var address: String = ""
-    /// 外网地址：Tailscale IP（如 100.x.x.x:8765）或域名（如 xxx.ts.net:8765）
-    @AppStorage("hub_remote_address") var remoteAddress: String = ""
+    /// 外网地址写死：内置 Tailscale 本机代理（见 TailscaleBridge），
+    /// 不用填、不用存。旧版存的中继地址在 init 里清掉。
+    var remoteAddress: String { TailscaleBridge.proxyAddress }
     /// 上次连通的入口，日常请求直接走它；checkStatus 检测时局域网优先
     @AppStorage("hub_active_endpoint") var activeEndpointRaw: String = HubEndpoint.lan.rawValue
     var activeEndpoint: HubEndpoint {
         get { HubEndpoint(rawValue: activeEndpointRaw) ?? .lan }
         set { activeEndpointRaw = newValue.rawValue }
     }
+    /// 配对会话（配对码换的，局域网/外网通用）；所有请求带 X-Session 头
     @AppStorage("hub_session") var session: String = ""
     @AppStorage("hub_device_name") var deviceName: String = "iPhone"
     @Published var connected = false
@@ -327,6 +331,14 @@ final class HubStore: ObservableObject {
     var clipLastText = ""
     var clipForegroundActive = false
 
+    init() {
+        // 清掉旧版外网中继账号的残留（中继地址/鉴权/用户名），
+        // 外网改走内置 Tailscale 后这些都不再用
+        for key in ["hub_remote_address", "hub_auth", "hub_username"] {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+    }
+
     static func normalizedBase(_ raw: String) -> URL? {
         // 去掉所有空白（粘贴地址常带空格/换行，URL(string:) 遇到会直接 nil）
         var a = raw.filter { !$0.isWhitespace }
@@ -351,9 +363,10 @@ final class HubStore: ObservableObject {
 
     var currentAddress: String { savedAddress(for: currentEndpoint) }
 
-    /// 设置页显示用，如「外网 100.64.0.1:8765」
+    /// 设置页显示用，如「局域网 192.168.1.10:8765」「外网（Tailscale）」
     var activeAddressDescription: String {
-        currentAddress.isEmpty ? "未填写" : "\(currentEndpoint.label) \(currentAddress)"
+        if currentEndpoint == .remote { return "外网（Tailscale）" }
+        return currentAddress.isEmpty ? "未填写" : "局域网 \(currentAddress)"
     }
 
     /// 两个入口按尝试顺序（局域网优先，家里走局域网更快），去掉没填的和重复的
@@ -367,7 +380,12 @@ final class HubStore: ObservableObject {
 
     var baseURL: URL? { Self.normalizedBase(currentAddress) }
 
-    var isPaired: Bool { baseURL != nil && !session.isEmpty }
+    /// 能否进主界面：已配对（有 session）。外网地址恒为本机
+    /// Tailscale 代理，baseURL 不会为空；配对码局域网/外网都能配。
+    var isPaired: Bool { !session.isEmpty }
+
+    /// 401 时给人看的话
+    var authFailureMessage: String { "会话失效，请重新配对" }
 
     /// 设置页手动切线路：切过去立刻检测，连不上会自动切到另一个
     func useEndpoint(_ endpoint: HubEndpoint) {
@@ -392,17 +410,23 @@ final class HubStore: ObservableObject {
                          body: Data? = nil, contentType: String? = "application/json") throws -> URLRequest {
         guard let base = Self.normalizedBase(savedAddress(for: endpoint)),
               let url = URL(string: base.absoluteString + path) else {
-            throw HubError.message("请先在设置里填写局域网或外网地址")
+            throw HubError.message("中枢地址有误，去设置里检查局域网地址，或登录 Tailscale 走外网")
         }
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.timeoutInterval = 20
-        if !session.isEmpty { req.setValue(session, forHTTPHeaderField: "X-Session") }
+        applyAuthHeaders(to: &req)
         if let body = body {
             req.httpBody = body
             if let ct = contentType { req.setValue(ct, forHTTPHeaderField: "Content-Type") }
         }
         return req
+    }
+
+    /// 所有中枢请求统一带配对会话头 X-Session。远程帧/流请求也走
+    /// request()，同样带上；切线路重试复制原请求，头不丢。
+    private func applyAuthHeaders(to req: inout URLRequest) {
+        if !session.isEmpty { req.setValue(session, forHTTPHeaderField: "X-Session") }
     }
 
     /// 发请求，当前入口连不上时自动换另一个入口重试一次。
@@ -456,7 +480,7 @@ final class HubStore: ObservableObject {
     private func send<T: Decodable>(_ req: URLRequest, as type: T.Type) async throws -> T {
         let (data, resp) = try await dataWithFailover(req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        if code == 401 { connected = false; throw HubError.message("会话失效，请重新配对") }
+        if code == 401 { connected = false; throw HubError.message(authFailureMessage) }
         if code >= 400 {
             let msg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
             throw HubError.message(msg ?? "请求失败（HTTP \(code)）")
@@ -468,15 +492,15 @@ final class HubStore: ObservableObject {
         (try? JSONSerialization.data(withJSONObject: dict)) ?? Data()
     }
 
-    // 配对：地址 + 6 位配对码换会话。局域网连不上自动试外网地址，
-    // 这样在外面会话失效也能靠 Tailscale 重新配对。服务端明确回错
+    // 配对：6 位配对码换会话，只需一次。先试局域网地址（填了的话），
+    // 连不上自动试外网（Tailscale 代理），在外面也能配。服务端明确回错
     // （配对码不对等）不换地址重试，换了还是同一台中枢。
     func pair(code: String) async throws {
         let candidates = [HubEndpoint.lan, .remote].filter {
             Self.normalizedBase(savedAddress(for: $0)) != nil
         }
         guard !candidates.isEmpty else {
-            throw HubError.message("请先在设置里填写局域网或外网地址")
+            throw HubError.message("中枢地址有误，去设置里检查局域网地址，或登录 Tailscale 走外网")
         }
         var lastError: Error? = nil
         for endpoint in candidates {
@@ -504,11 +528,11 @@ final class HubStore: ObservableObject {
                 continue
             }
         }
-        throw HubError.message("配对失败，局域网和外网地址都连不上：\(lastError?.localizedDescription ?? "检查地址")")
+        throw HubError.message("配对失败，局域网和外网都连不上（外网需先登录 Tailscale）：\(lastError?.localizedDescription ?? "检查地址")")
     }
 
-    /// 用已存 session 探某个地址的 /api/status（不改保存的地址）。
-    /// unauthorized=true 表示那台中枢应答了但 session 对不上（401）。
+    /// 带已存会话（X-Session）探某个地址的 /api/status
+    /// （不改保存的地址）。unauthorized=true 表示中枢应答了但鉴权对不上（401）。
     private func probeStatus(address candidate: String, timeout: TimeInterval = 5)
         async -> (ok: Bool, unauthorized: Bool, status: StatusResponse?) {
         guard let base = Self.normalizedBase(candidate),
@@ -517,7 +541,7 @@ final class HubStore: ObservableObject {
         }
         var req = URLRequest(url: url)
         req.timeoutInterval = timeout
-        if !session.isEmpty { req.setValue(session, forHTTPHeaderField: "X-Session") }
+        applyAuthHeaders(to: &req)
         do {
             let (data, resp) = try await URLSession.shared.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -540,13 +564,17 @@ final class HubStore: ObservableObject {
     }
 
     /// 启动/回前台/点重新检测时调用：先探局域网（家里走局域网更快），
-    /// 连不上自动切外网地址再探；两个都不通才在局域网里查找中枢
-    /// （电脑 IP 变了的常见情况），找到且原 session 验证通过就更新
-    /// 局域网地址直接重连，不用重新配对。preferring 是设置页手动
+    /// 连不上自动切外网（Tailscale 代理）再探；两个都不通才在局域网里
+    /// 查找中枢（电脑 IP 变了的常见情况），找到且原 session 验证通过
+    /// 就更新局域网地址直接重连，不用重新配对。preferring 是设置页手动
     /// 切线路时指定的入口，优先探它。在外面（上次走外网）时局域网
     /// 只快速探 2.5 秒，免得每次回前台都干等超时。
     func checkStatus(preferring: HubEndpoint? = nil) async {
-        guard isPaired else { connected = false; statusText = "未配对"; return }
+        guard isPaired else {
+            connected = false
+            statusText = "未配对"
+            return
+        }
         if !connected { statusText = "正在连接中枢…" }
         var sawUnauthorized = false
         let ordered = preferring.map { [$0, $0.other] } ?? endpointCandidates
@@ -568,9 +596,11 @@ final class HubStore: ObservableObject {
         if await discoverAndReconnect(manual: false) { return }
         connected = false
         if sawUnauthorized {
-            statusText = "会话失效，请重新配对"
+            statusText = authFailureMessage
         } else if candidates.count > 1 {
-            statusText = "连不上中枢（局域网和外网都试过了）"
+            statusText = TailscaleBridge.shared.isRunning
+                ? "连不上中枢（局域网和外网都试过了）"
+                : "连不上中枢（外网需先登录 Tailscale）"
         } else {
             statusText = "连不上中枢"
         }
@@ -597,7 +627,7 @@ final class HubStore: ObservableObject {
 
         switch result {
         case .found(let hub):
-            if session.isEmpty {
+            if !isPaired {
                 // 还没配对：只把地址填好，等用户填配对码
                 address = hub.address
                 activeEndpoint = .lan
@@ -605,7 +635,7 @@ final class HubStore: ObservableObject {
                 if manual { showToast("已找到中枢 \(hub.host)") }
                 return true
             }
-            // 已配对：先用原 session 验证是自家中枢，再改保存的地址，
+            // 已配对：先用原会话验证是自家中枢，再改保存的地址，
             // 免得在别的 Wi-Fi 上找到别人的中枢把地址改错
             let probe = await probeStatus(address: hub.address)
             if probe.ok {
@@ -621,8 +651,8 @@ final class HubStore: ObservableObject {
                 address = hub.address
                 activeEndpoint = .lan
                 connected = false
-                statusText = "会话失效，请重新配对"
-                discoveryMessage = "找到中枢 \(hub.host)，但原来的配对已失效，请在下面重新配对"
+                statusText = authFailureMessage
+                discoveryMessage = "找到中枢 \(hub.host)，但原来的配对已失效，请重新配对"
             } else if probe.unauthorized {
                 discoveryMessage = "找到一台中枢（\(hub.host)）但配对对不上，没改动原地址"
             } else {
@@ -643,6 +673,7 @@ final class HubStore: ObservableObject {
         session = ""
         connected = false
         statusText = "未配对"
+        stopClipboardSync()
     }
 
     // MARK: 文件（家庭共用文件夹，服务端共享空间）
@@ -799,7 +830,7 @@ final class HubStore: ObservableObject {
         let req = try request("/api/qrcode?text=\(encoded)")
         let (data, resp) = try await dataWithFailover(req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        if code == 401 { connected = false; throw HubError.message("会话失效，请重新配对") }
+        if code == 401 { connected = false; throw HubError.message(authFailureMessage) }
         if code >= 400 {
             let msg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
             throw HubError.message(msg ?? "二维码生成失败（HTTP \(code)）")
@@ -827,7 +858,8 @@ final class HubStore: ObservableObject {
     // MARK: 远程桌面（MJPEG 看屏 + 画面比例坐标 0-1 操作鼠标）
 
     /// MJPEG 流请求（multipart boundary=hubframe，每帧带 Content-Length）。
-    /// 鉴权头 + session 查询参数双保险；timeoutInterval 是无数据超时，
+    /// 鉴权走 request() 统一带的 X-Session 头，配对时
+    /// 再加 session 查询参数双保险；timeoutInterval 是无数据超时，
     /// 帧流持续到达不会误杀，服务端单次连接最长 600 秒。
     /// scale 固定两位小数（"1.00"/"0.75"/"0.50"）：服务端 parse::<f64> 都认，
     /// 但 "\(1.0)" 这类插值格式随 Swift 版本可能变，写死格式最稳。
@@ -838,29 +870,36 @@ final class HubStore: ObservableObject {
     }
 
     func screenStreamRequest(fps: Int, scale: Double, quality: Int) throws -> URLRequest {
-        let s = session.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? session
-        var req = try request("/api/screen/stream?fps=\(fps)&\(frameQuery(scale: scale, quality: quality))&session=\(s)")
+        var path = "/api/screen/stream?fps=\(fps)&\(frameQuery(scale: scale, quality: quality))"
+        if !session.isEmpty {
+            let s = session.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? session
+            path += "&session=\(s)"
+        }
+        var req = try request(path)
         req.timeoutInterval = 20
         req.cachePolicy = .reloadIgnoringLocalCacheData
         return req
     }
 
     /// 单帧拉取（iOS 轮询）：画面没变服务端回 204（result.data 为 nil）。
-    /// 鉴权走 X-Session 头（request() 统一带，服务端认小写 x-session）；
+    /// 鉴权走 request() 统一带的 X-Session 头；
     /// 失败抛 ScreenFrameFailure，状态码/实际地址/原因齐全，界面直接显示。
     func screenFrame(scale: Double, quality: Int, etag: String?,
                      endpoint: HubEndpoint? = nil) async throws -> ScreenFrameResult {
         let req: URLRequest
         do {
-            // 鉴权头 + session 查询参数双保险（同 MJPEG 流）：个别代理/
-            // LiveContainer 环境下自定义头可能被吞，查询参数兜底
-            let s = session.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? session
-            req = try request("/api/screen/frame?\(frameQuery(scale: scale, quality: quality))&session=\(s)",
-                              endpoint: endpoint ?? currentEndpoint)
+            // 鉴权头 X-Session 由 request() 统一带；
+            // 配对时再加 session 查询参数双保险（同 MJPEG 流）
+            var path = "/api/screen/frame?\(frameQuery(scale: scale, quality: quality))"
+            if !session.isEmpty {
+                let s = session.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? session
+                path += "&session=\(s)"
+            }
+            req = try request(path, endpoint: endpoint ?? currentEndpoint)
         } catch {
             throw ScreenFrameFailure(
                 statusCode: nil, requestURL: nil, shortReason: "没填地址",
-                message: "还没填中枢地址（或地址格式不对）：\(activeAddressDescription)。去「设置」填局域网/外网地址并配对。",
+                message: "中枢地址有误：\(activeAddressDescription)。去「设置」检查局域网地址，或登录 Tailscale 走外网。",
                 isFatal: true)
         }
         var frameReq = req
@@ -908,8 +947,8 @@ final class HubStore: ObservableObject {
         case 401:
             connected = false
             throw ScreenFrameFailure(
-                statusCode: 401, requestURL: hitURL, shortReason: "会话失效",
-                message: "会话失效（401）：配对已过期或电脑上的中枢重装过。去「设置」重新配对。\(suffix)",
+                statusCode: 401, requestURL: hitURL, shortReason: "登录失效",
+                message: "登录/配对失效（401）：\(authFailureMessage)。\(suffix)",
                 isFatal: true)
         case 501:
             throw ScreenFrameFailure(
@@ -946,7 +985,7 @@ final class HubStore: ObservableObject {
         case .timedOut:
             return ScreenFrameFailure(
                 statusCode: nil, requestURL: url, shortReason: "连接超时",
-                message: "连接超时：\(host) 4 秒没回应。电脑关机/休眠、中枢没启动，或不在同一网络（出门要开 Tailscale 并填外网地址）。",
+                message: "连接超时：\(host) 4 秒没回应。电脑关机/休眠、中枢没启动，或不在同一网络（出门走外网需登录 Tailscale）。",
                 isFatal: false)
         case .cannotConnectToHost:
             return ScreenFrameFailure(
@@ -1160,7 +1199,7 @@ extension HubStore {
     /// App 打开/回前台时调用：自动同步一次并启动前台监听
     func clipboardForeground() {
         guard clipAutoSync else { clipSyncStatus = "剪贴板自动同步已关"; return }
-        guard isPaired else { clipSyncStatus = "未配对，剪贴板未同步"; return }
+        guard isPaired else { clipSyncStatus = "未登录，剪贴板未同步"; return }
         clipForegroundActive = true
         Task {
             await syncClipboardOnForeground()
