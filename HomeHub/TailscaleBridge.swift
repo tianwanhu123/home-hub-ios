@@ -78,6 +78,45 @@ final class TailscaleBridge: ObservableObject {
     static let hostname = "home-hub-ios"
 
     @Published private(set) var status = TailscaleStatus()
+    /// 外网多账号：每个账号独立 tsnet 状态目录，切换即停旧启新
+    struct Account: Codable, Identifiable { var id: String; var name: String }
+    @Published private(set) var accounts: [Account] = []
+    @Published private(set) var activeAccountID: String = ""
+    private func loadAccounts() {
+        let d = UserDefaults.standard
+        if let data = d.data(forKey: "ts_accounts"),
+           let list = try? JSONDecoder().decode([Account].self, from: data), !list.isEmpty {
+            accounts = list
+        } else { accounts = [Account(id: "default", name: "账号 1")] }
+        activeAccountID = d.string(forKey: "ts_active_account") ?? accounts[0].id
+        if !accounts.contains(where: { $0.id == activeAccountID }) { activeAccountID = accounts[0].id }
+        saveAccounts()
+    }
+    private func saveAccounts() {
+        let d = UserDefaults.standard
+        d.set(try? JSONEncoder().encode(accounts), forKey: "ts_accounts")
+        d.set(activeAccountID, forKey: "ts_active_account")
+    }
+    func addAccount() {
+        loadAccounts()
+        let acc = Account(id: UUID().uuidString, name: "账号 \(accounts.count + 1)")
+        accounts.append(acc); saveAccounts()
+        switchAccount(acc.id)
+    }
+    func switchAccount(_ id: String) {
+        loadAccounts()
+        guard accounts.contains(where: { $0.id == id }) else { return }
+        activeAccountID = id; saveAccounts()
+        started = false; status = TailscaleStatus()
+        Task.detached(priority: .userInitiated) { TsbridgeStop() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.startIfNeeded() }
+    }
+    func deleteAccount(_ id: String) {
+        loadAccounts()
+        guard accounts.count > 1, id != activeAccountID else { return }
+        accounts.removeAll { $0.id == id }; saveAccounts()
+        try? FileManager.default.removeItem(atPath: Self.stateDir(accountID: id))
+    }
     /// 代理监听是否已起来（"ok" 以外是错误信息，设置页显示）
     @Published private(set) var proxyError: String? = nil
 
@@ -109,7 +148,8 @@ final class TailscaleBridge: ObservableObject {
     func startIfNeeded() {
         guard !started else { return }
         started = true
-        let dir = Self.stateDir()
+        loadAccounts()
+        let dir = Self.stateDir(accountID: activeAccountID)
         Task.detached(priority: .userInitiated) {
             let json = TsbridgeStart(dir, Self.hostname) ?? ""
             let proxy = TsbridgeStartProxy(Self.peerPrefix, Self.proxyPort) ?? ""
@@ -166,11 +206,11 @@ final class TailscaleBridge: ObservableObject {
         }
     }
 
-    private static func stateDir() -> String {
+    private static func stateDir(accountID: String = "default") -> String {
         let base = FileManager.default.urls(
             for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        let dir = base.appendingPathComponent("tsnet", isDirectory: true)
+        let dir = base.appendingPathComponent(accountID == "default" ? "tsnet" : "tsnet-\(accountID)", isDirectory: true)
         try? FileManager.default.createDirectory(
             at: dir, withIntermediateDirectories: true)
         return dir.path

@@ -1,105 +1,115 @@
 import SwiftUI
 
-// MARK: - 设置（主列表紧凑，配置进二级页）
-//
-// 主页只留：连接状态、外网（内置 Tailscale 登录状态）、
-// 中枢连接（二级：局域网地址/线路切换）、剪贴板（二级：自动同步
-// 开关+内容列表，复用 ClipboardView）、重新配对、关于。
-// 剪贴板不占底部 Tab。
-
+// 设置主页只留入口，全部进二级页；中枢连接/剪贴板只在这里有入口
 struct SettingsView: View {
     @EnvironmentObject var store: HubStore
-    @State private var code = ""
-    @State private var busy = false
-
+    @ObservedObject private var tailscale = TailscaleBridge.shared
     var body: some View {
         NavigationStack {
             Form {
                 Section {
                     HStack(spacing: 8) {
-                        Circle().fill(store.connected ? .green : .orange)
-                            .frame(width: 9, height: 9)
+                        Circle().fill(store.connected ? .green : .orange).frame(width: 9, height: 9)
                         Text(store.statusText).font(.subheadline)
                         Spacer()
-                        Button("重新检测") { Task { await store.checkStatus() } }
-                            .font(.subheadline)
-                    }
-                    NavigationLink {
-                        HubConnectionSettingsView()
-                    } label: {
-                        settingsRow(icon: "house.fill", color: .blue,
-                                    title: "中枢连接",
-                                    subtitle: store.activeAddressDescription)
-                    }
-                    NavigationLink {
-                        ClipboardView()
-                    } label: {
-                        settingsRow(icon: "doc.on.clipboard.fill", color: .purple,
-                                    title: "剪贴板",
-                                    subtitle: (store.clipAutoSync
-                                               ? "自动同步已开" : "自动同步已关")
-                                        + " · 共 \(store.clipHistoryTotal) 条")
+                        Button("重新检测") { Task { await store.checkStatus() } }.font(.subheadline)
                     }
                 }
-
-                Section("外网（Tailscale）") {
-                    TailscaleLoginView()
-                }
-
-                Section("重新配对") {
-                    HStack(spacing: 10) {
-                        TextField("6 位配对码", text: $code)
-                            .keyboardType(.numberPad)
-                        Button {
-                            busy = true
-                            Task {
-                                do {
-                                    try await store.pair(
-                                        code: code.trimmingCharacters(in: .whitespaces))
-                                    store.showToast("配对成功")
-                                    code = ""
-                                } catch { store.showToast(error.localizedDescription) }
-                                busy = false
-                            }
-                        } label: {
-                            if busy { ProgressView() } else { Text("配对") }
-                        }
-                        .disabled(busy || code.isEmpty)
+                Section {
+                    NavigationLink { HubConnectionSettingsView() } label: {
+                        settingsRow(icon: "house.fill", color: .blue, title: "中枢连接", subtitle: store.activeAddressDescription)
+                    }
+                    NavigationLink { ExternalAccountsView() } label: {
+                        settingsRow(icon: "globe", color: .green, title: "外网账号", subtitle: tailscale.statusLine)
+                    }
+                    NavigationLink { ClipboardView() } label: {
+                        settingsRow(icon: "doc.on.clipboard.fill", color: .purple, title: "剪贴板同步",
+                                    subtitle: (store.clipAutoSync ? "自动同步已开" : "自动同步已关") + " · 共 \(store.clipHistoryTotal) 条")
+                    }
+                    NavigationLink { PairingView() } label: {
+                        settingsRow(icon: "link", color: .orange, title: "配对管理",
+                                    subtitle: store.session.isEmpty ? "未配对" : "已配对")
                     }
                 }
-
-                if !store.session.isEmpty {
-                    Section {
-                        Button(role: .destructive) { store.unpair() } label: {
-                            Text("解除配对")
-                        }
-                    }
-                }
-
                 Section("关于") {
                     LabeledContent("应用", value: "家庭中枢 iOS 版")
-                    LabeledContent("说明", value: "回家连共享 · 打字上电脑 · 家庭设备")
                 }
             }
-            .navigationTitle("设置")
-            .navigationBarTitleDisplayMode(.inline)
-            .dismissKeyboardToolbar()
+            .navigationTitle("设置").navigationBarTitleDisplayMode(.inline)
         }
     }
-
-    private func settingsRow(icon: String, color: Color,
-                             title: String, subtitle: String) -> some View {
+    private func settingsRow(icon: String, color: Color, title: String, subtitle: String) -> some View {
         HStack(spacing: 12) {
-            Image(systemName: icon)
-                .foregroundStyle(.white)
-                .frame(width: 30, height: 30)
+            Image(systemName: icon).foregroundStyle(.white).frame(width: 30, height: 30)
                 .background(color, in: RoundedRectangle(cornerRadius: 8))
             VStack(alignment: .leading, spacing: 1) {
                 Text(title)
-                Text(subtitle)
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
         }
+    }
+}
+
+// 二级页：外网账号（多账号，无说明文字）
+struct ExternalAccountsView: View {
+    @ObservedObject private var tailscale = TailscaleBridge.shared
+    var body: some View {
+        Form {
+            Section {
+                ForEach(tailscale.accounts) { acc in
+                    HStack {
+                        Text(acc.name)
+                        Spacer()
+                        if acc.id == tailscale.activeAccountID {
+                            Text(tailscale.statusLine).font(.caption).foregroundStyle(.secondary)
+                            Image(systemName: "checkmark").foregroundStyle(.blue)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture { if acc.id != tailscale.activeAccountID { tailscale.switchAccount(acc.id) } }
+                    .swipeActions {
+                        if acc.id != tailscale.activeAccountID {
+                            Button("删除", role: .destructive) { tailscale.deleteAccount(acc.id) }
+                        }
+                    }
+                }
+                Button { tailscale.addAccount() } label: { Label("添加账号", systemImage: "plus.circle") }
+            }
+            Section { TailscaleLoginView() }
+        }
+        .navigationTitle("外网账号").navigationBarTitleDisplayMode(.inline)
+        .onAppear { tailscale.refresh() }
+    }
+}
+
+// 二级页：配对管理
+struct PairingView: View {
+    @EnvironmentObject var store: HubStore
+    @State private var code = ""
+    @State private var busy = false
+    var body: some View {
+        Form {
+            Section("重新配对") {
+                HStack(spacing: 10) {
+                    TextField("6 位配对码", text: $code).keyboardType(.numberPad)
+                    Button {
+                        busy = true
+                        Task {
+                            do { try await store.pair(code: code.trimmingCharacters(in: .whitespaces))
+                                 store.showToast("配对成功"); code = ""
+                            } catch { store.showToast(error.localizedDescription) }
+                            busy = false
+                        }
+                    } label: { if busy { ProgressView() } else { Text("配对") } }
+                    .disabled(busy || code.isEmpty)
+                }
+            }
+            if !store.session.isEmpty {
+                Section { Button(role: .destructive) { store.unpair() } label: { Text("解除配对") } }
+            }
+        }
+        .navigationTitle("配对管理").navigationBarTitleDisplayMode(.inline)
+        .dismissKeyboardToolbar()
     }
 }
 
@@ -139,7 +149,7 @@ struct HubConnectionSettingsView: View {
                 }
             }
 
-            Section("地址（自动切换，不用管）") {
+            Section("地址") {
                 addressField(title: "局域网地址（家里）",
                              placeholder: "如 192.168.1.10:8765",
                              text: $store.address)
@@ -167,10 +177,6 @@ struct HubConnectionSettingsView: View {
                 }
             }
 
-            Section {
-                Text("在家自动优先走局域网，出门连不上局域网会自动切到外网（内置 Tailscale，登录一次就行），回到家也会自动切回来。外网地址不用填。电脑局域网 IP 变了不用记：两个都连不上时会自动在局域网里查找，找到后用原来的配对直接重连。")
-                    .font(.footnote).foregroundStyle(.secondary)
-            }
         }
         .navigationTitle("中枢连接")
         .navigationBarTitleDisplayMode(.inline)
@@ -241,11 +247,9 @@ struct TailscaleLoginView: View {
                         .foregroundStyle(peer.online ? .green : .orange)
                 }
             } else {
-                Text("还没找到家里中枢：确认电脑端已启动并登录同一个 Tailscale 账号。")
+                Text("家里中枢未找到")
                     .font(.footnote).foregroundStyle(.orange)
             }
-            Text("出门自动走外网连回家，地址不用填。在家仍优先走局域网。")
-                .font(.footnote).foregroundStyle(.secondary)
         } else if status.needsLogin {
             Button {
                 tailscale.openLogin()
@@ -264,15 +268,11 @@ struct TailscaleLoginView: View {
             .buttonStyle(.borderedProminent)
             .controlSize(boxed ? .large : .regular)
             .disabled(status.loginURL == nil)
-            Text("点按钮在 Safari 里登录和电脑端同一个 Tailscale 账号，登完回到本 App 就自动连上。只需登一次。")
-                .font(.footnote).foregroundStyle(.secondary)
         } else {
             if let proxyError = tailscale.proxyError {
                 Text("外网代理启动失败：\(proxyError)")
                     .font(.footnote).foregroundStyle(.red)
             }
-            Text("外网正在启动，稍等几秒；一直不行就点重新检测。")
-                .font(.footnote).foregroundStyle(.secondary)
         }
     }
 }
