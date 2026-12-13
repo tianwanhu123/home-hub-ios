@@ -118,7 +118,7 @@ enum HubDiscovery {
                 let n = buf.withUnsafeMutableBufferPointer { b in
                     withUnsafeMutablePointer(to: &src) { ptr in
                         ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                            recvfrom(fd, b.baseAddress, buf.count, 0, $0, &srcLen)
+                            recvfrom(fd, b.baseAddress, b.count, 0, $0, &srcLen)
                         }
                     }
                 }
