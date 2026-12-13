@@ -4,7 +4,7 @@ import UIKit
 // MARK: - 收起键盘（微信输入法没有收起按钮，App 自己给）
 //
 // 键盘上方工具栏常驻「收起键盘」：点按对当前第一响应者发
-// resignFirstResponder，打字页的 UITextView 和各页 TextField/搜索框通用。
+// resignFirstResponder，远程页的 UITextView 和各页 TextField/搜索框通用。
 // 用法：在带输入框的页面根视图上加 .dismissKeyboardToolbar()。
 
 struct DismissKeyboardButton: View {
@@ -31,30 +31,26 @@ extension View {
     }
 }
 
+// 底部 Tab：远程 / 共享 / 家庭设备 / 设置。
+// 剪贴板不占 Tab，收进「设置 → 剪贴板」二级页（开关+内容列表）。
 enum HubTab {
-    case remote, type, clipboard, files, devices, settings
+    case remote, files, devices, settings
 }
 
 struct ContentView: View {
     @EnvironmentObject var store: HubStore
     @Environment(\.scenePhase) private var scenePhase
-    // 打字是核心需求，默认打开打字页
-    @State private var selectedTab: HubTab = .type
+    // 默认落共享页（首页）；打字统一进远程页底部打字栏，不再有单独打字页
+    @State private var selectedTab: HubTab = .files
 
     var body: some View {
         Group {
             if store.isPaired {
                 TabView(selection: $selectedTab) {
-                    // 远程桌面放最前面，最显眼
-                    RemoteView()
+                    // 远程桌面放最前面，最显眼；打字也在远程页里（底部打字栏）
+                    RemoteView(onExit: { selectedTab = .files })
                         .tabItem { Label("远程", systemImage: "display") }
                         .tag(HubTab.remote)
-                    TypeView()
-                        .tabItem { Label("打字", systemImage: "keyboard.fill") }
-                        .tag(HubTab.type)
-                    ClipboardView()
-                        .tabItem { Label("剪贴板", systemImage: "doc.on.clipboard") }
-                        .tag(HubTab.clipboard)
                     FilesView()
                         .tabItem { Label("共享", systemImage: "folder.fill") }
                         .tag(HubTab.files)
@@ -65,6 +61,8 @@ struct ContentView: View {
                         .tabItem { Label("设置", systemImage: "gearshape.fill") }
                         .tag(HubTab.settings)
                 }
+                // 远程页全屏画面（UU 式）：隐藏 Tab 栏，侧边栏「退出远程」离开
+                .toolbar(selectedTab == .remote ? .hidden : .visible, for: .tabBar)
             } else {
                 PairView()
             }

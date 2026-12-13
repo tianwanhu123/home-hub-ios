@@ -5,10 +5,13 @@ import UniformTypeIdentifiers
 
 // MARK: - 共享页（家庭共用文件夹 = 中枢共享空间）
 //
+// 只显示共享了什么：页面以文件列表为主，不做上传二级页/大区块。
 // 浏览：文件夹层层进、返回、下拉刷新、搜索当前目录；
 // 打开：点文件下载到本机后 QuickLook 预览（图片/视频/PDF/文档）；
 // 下载/分享：长按文件「下载并分享」走系统分享（存文件/发微信等）；
-// 上传：照片/视频或任意文件到当前目录，带进度提示，成功才报完成。
+// 上传只是菜单里的一个选项：右上角工具栏菜单选上传到当前目录，
+// 或长按文件/文件夹在文件菜单里选上传（长按文件夹传进该文件夹），
+// 带进度提示，成功才报完成。更多工具只在根目录列表下方留一行入口。
 
 struct FilesView: View {
     @EnvironmentObject var store: HubStore
@@ -25,6 +28,8 @@ struct FilesView: View {
     @State private var busyText: String? = nil   // 下载/上传进度提示
     @State private var searchText = ""
     @State private var error: String? = nil
+    /// 本次上传的目标目录（工具栏菜单=当前目录，长按文件夹=该文件夹）
+    @State private var uploadFolder = ""
 
     private var visibleItems: [FileItem] {
         let sorted = items.sorted {
@@ -58,7 +63,7 @@ struct FilesView: View {
                 if loading {
                     HStack { Spacer(); ProgressView(); Spacer() }
                 } else if visibleItems.isEmpty {
-                    Text(searchText.isEmpty ? "这里是空的，点右上角 + 上传文件"
+                    Text(searchText.isEmpty ? "这里还没有共享文件。点右上角菜单，可选上传到这里"
                                             : "没找到匹配的文件")
                         .foregroundStyle(.secondary)
                 }
@@ -92,6 +97,26 @@ struct FilesView: View {
                                 Label("下载并分享", systemImage: "square.and.arrow.up")
                             }
                         }
+                        // 上传只是文件菜单里的选项：长按文件夹传进该
+                        // 文件夹，长按文件传到当前目录
+                        Button {
+                            uploadFolder = item.is_dir
+                                ? join(currentPath, item.name) : currentPath
+                            showPhotos = true
+                        } label: {
+                            Label(item.is_dir ? "上传照片/视频到此文件夹"
+                                              : "上传照片/视频到这里",
+                                  systemImage: "photo.on.rectangle")
+                        }
+                        Button {
+                            uploadFolder = item.is_dir
+                                ? join(currentPath, item.name) : currentPath
+                            showImporter = true
+                        } label: {
+                            Label(item.is_dir ? "上传文件到此文件夹"
+                                              : "上传文件到这里",
+                                  systemImage: "doc.badge.plus")
+                        }
                         Button(role: .destructive) { delete(item) } label: {
                             Label("删除", systemImage: "trash")
                         }
@@ -101,6 +126,11 @@ struct FilesView: View {
                             Label("删除", systemImage: "trash")
                         }
                     }
+                }
+                // 更多工具二级页入口只在共享根目录、文件列表下方留一行，
+                // 不占 Tab、不进子文件夹、不压过文件列表
+                if currentPath.isEmpty && searchText.isEmpty {
+                    MoreToolsSection()
                 }
             }
             .navigationTitle(currentPath.isEmpty ? "共享空间"
@@ -116,12 +146,20 @@ struct FilesView: View {
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
+                    // 上传只是工具栏菜单里的选项，不单独做上传页/大区块
                     Menu {
-                        Button { showPhotos = true } label: { Label("上传照片/视频", systemImage: "photo.on.rectangle") }
-                        Button { showImporter = true } label: { Label("上传文件", systemImage: "doc.badge.plus") }
+                        Button {
+                            uploadFolder = currentPath
+                            showPhotos = true
+                        } label: { Label("上传照片/视频到这里", systemImage: "photo.on.rectangle") }
+                        Button {
+                            uploadFolder = currentPath
+                            showImporter = true
+                        } label: { Label("上传文件到这里", systemImage: "doc.badge.plus") }
                         Button { showMkdir = true } label: { Label("新建文件夹", systemImage: "folder.badge.plus") }
                         Button { Task { await load() } } label: { Label("刷新", systemImage: "arrow.clockwise") }
                     } label: { Image(systemName: "plus.circle.fill").font(.title3) }
+                    .accessibilityLabel("上传和更多操作")
                 }
             }
             .fileImporter(isPresented: $showImporter, allowedContentTypes: [.item],
@@ -223,6 +261,7 @@ struct FilesView: View {
     }
 
     func uploadFiles(_ urls: [URL]) async {
+        let folder = uploadFolder
         var ok = 0
         for (index, url) in urls.enumerated() {
             busyText = "正在上传 \(index + 1)/\(urls.count)：\(url.lastPathComponent)"
@@ -230,7 +269,7 @@ struct FilesView: View {
             do {
                 let data = try Data(contentsOf: url)
                 try await store.upload(data: data, name: url.lastPathComponent,
-                                       folder: currentPath)
+                                       folder: folder)
                 ok += 1
             } catch { self.error = error.localizedDescription }
             if scoped { url.stopAccessingSecurityScopedResource() }
@@ -241,6 +280,7 @@ struct FilesView: View {
     }
 
     func uploadPhotos(_ picked: [PhotosPickerItem]) async {
+        let folder = uploadFolder
         var ok = 0
         for (i, item) in picked.enumerated() {
             busyText = "正在上传照片/视频 \(i + 1)/\(picked.count)…"
@@ -248,8 +288,9 @@ struct FilesView: View {
                 if let data = try await item.loadTransferable(type: Data.self) {
                     let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
                     let name = "IMG_\(Int(Date().timeIntervalSince1970))_\(i).\(ext)"
-                    // 传到当前目录，所见即所得（根目录不再偷偷进「照片」）
-                    try await store.upload(data: data, name: name, folder: currentPath)
+                    // 传到菜单选定的目录（当前目录或长按的文件夹），
+                    // 所见即所得，根目录不再偷偷进「照片」
+                    try await store.upload(data: data, name: name, folder: folder)
                     ok += 1
                 }
             } catch { self.error = error.localizedDescription }

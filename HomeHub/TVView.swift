@@ -505,9 +505,9 @@ struct PhoneDeviceView: View {
             Section("同步") {
                 Toggle("剪贴板自动同步", isOn: $store.clipAutoSync)
                 NavigationLink {
-                    ClipboardSyncSettingsView()
+                    ClipboardView()
                 } label: {
-                    Label("剪贴板同步设置", systemImage: "doc.on.clipboard.fill")
+                    Label("剪贴板（开关与内容）", systemImage: "doc.on.clipboard.fill")
                 }
                 NavigationLink {
                     HubConnectionSettingsView()

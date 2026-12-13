@@ -119,6 +119,24 @@ struct PhrasesResponse: Decodable {
     var items: [PhraseItem]
 }
 
+/// 桌面便签（GET /api/notes，服务端 notes.json，同步到电脑桌面）
+struct NoteItem: Identifiable, Decodable {
+    var id: Int
+    var text: String
+    var from: String?
+    var updated_at_str: String?
+}
+
+struct NotesResponse: Decodable {
+    var ok: Bool?
+    var items: [NoteItem]
+}
+
+struct OpenURLResponse: Decodable {
+    var ok: Bool?
+    var executed: Bool?
+}
+
 /// 打字通道状态（GET /api/text/state，延迟徽标测 RTT 用）
 struct TextStateResponse: Decodable {
     var ok: Bool?
@@ -739,6 +757,64 @@ final class HubStore: ObservableObject {
         return r.items
     }
 
+    func addPhrase(_ text: String) async throws {
+        _ = try await send(try request("/api/phrases", method: "POST",
+                                       body: jsonBody(["text": text])),
+                           as: PairResponse.self)
+    }
+
+    func deletePhrase(id: Int) async throws {
+        _ = try await send(try request("/api/phrases/delete", method: "POST",
+                                       body: jsonBody(["id": id])),
+                           as: PairResponse.self)
+    }
+
+    // MARK: 桌面便签 / 二维码互通（二级页用）
+
+    /// 便签列表，最新在前（GET /api/notes）
+    func fetchNotes() async throws -> [NoteItem] {
+        let r: NotesResponse = try await send(try request("/api/notes"),
+                                              as: NotesResponse.self)
+        return r.items
+    }
+
+    func addNote(_ text: String) async throws {
+        _ = try await send(try request("/api/notes", method: "POST",
+                                       body: jsonBody(["text": text])),
+                           as: PairResponse.self)
+    }
+
+    func deleteNote(id: Int) async throws {
+        _ = try await send(try request("/api/notes/delete", method: "POST",
+                                       body: jsonBody(["id": id])),
+                           as: PairResponse.self)
+    }
+
+    /// 文本/链接生成二维码 PNG（GET /api/qrcode?text=，上限约 213 字节）
+    func fetchQRCodePNG(text: String) async throws -> Data {
+        // urlQueryAllowed 不转义 & = ?，链接带参数会截断，必须用严格集
+        let encoded = text.addingPercentEncoding(
+            withAllowedCharacters: CharacterSet.alphanumerics
+                .union(CharacterSet(charactersIn: "-._~"))) ?? text
+        let req = try request("/api/qrcode?text=\(encoded)")
+        let (data, resp) = try await dataWithFailover(req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        if code == 401 { connected = false; throw HubError.message("会话失效，请重新配对") }
+        if code >= 400 {
+            let msg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
+            throw HubError.message(msg ?? "二维码生成失败（HTTP \(code)）")
+        }
+        return data
+    }
+
+    /// 在电脑上打开链接（POST /api/open，只支持 http/https）
+    func openOnPC(url: String) async throws -> Bool {
+        let r: OpenURLResponse = try await send(
+            try request("/api/open", method: "POST", body: jsonBody(["url": url])),
+            as: OpenURLResponse.self)
+        return r.executed ?? false
+    }
+
     func sendClipboard(_ text: String) async throws {
         try await uploadClipboard(text)
     }
@@ -772,10 +848,15 @@ final class HubStore: ObservableObject {
     /// 单帧拉取（iOS 轮询）：画面没变服务端回 204（result.data 为 nil）。
     /// 鉴权走 X-Session 头（request() 统一带，服务端认小写 x-session）；
     /// 失败抛 ScreenFrameFailure，状态码/实际地址/原因齐全，界面直接显示。
-    func screenFrame(scale: Double, quality: Int, etag: String?) async throws -> ScreenFrameResult {
+    func screenFrame(scale: Double, quality: Int, etag: String?,
+                     endpoint: HubEndpoint? = nil) async throws -> ScreenFrameResult {
         let req: URLRequest
         do {
-            req = try request("/api/screen/frame?\(frameQuery(scale: scale, quality: quality))")
+            // 鉴权头 + session 查询参数双保险（同 MJPEG 流）：个别代理/
+            // LiveContainer 环境下自定义头可能被吞，查询参数兜底
+            let s = session.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? session
+            req = try request("/api/screen/frame?\(frameQuery(scale: scale, quality: quality))&session=\(s)",
+                              endpoint: endpoint ?? currentEndpoint)
         } catch {
             throw ScreenFrameFailure(
                 statusCode: nil, requestURL: nil, shortReason: "没填地址",
@@ -783,9 +864,9 @@ final class HubStore: ObservableObject {
                 isFatal: true)
         }
         var frameReq = req
-        // 6 秒无数据算超时（原来 10 秒，自动切线路还要再等一轮，
-        // 黑屏干等太久；正常一帧局域网 <1 秒、外网也就几秒）
-        frameReq.timeoutInterval = 6
+        // 4 秒无数据算超时：正常一帧局域网 <1 秒、外网也就几秒；
+        // 地址失效时快速失败，远程页才能尽快切另一地址/重新发现中枢
+        frameReq.timeoutInterval = 4
         frameReq.cachePolicy = .reloadIgnoringLocalCacheData
         if let etag = etag { frameReq.setValue(etag, forHTTPHeaderField: "If-None-Match") }
         let sentURL = frameReq.url?.absoluteString
@@ -865,12 +946,12 @@ final class HubStore: ObservableObject {
         case .timedOut:
             return ScreenFrameFailure(
                 statusCode: nil, requestURL: url, shortReason: "连接超时",
-                message: "连接超时：\(host) 6 秒没回应。电脑关机/休眠、中枢没启动，或不在同一网络（出门要开 Tailscale 并填外网地址）。",
+                message: "连接超时：\(host) 4 秒没回应。电脑关机/休眠、中枢没启动，或不在同一网络（出门要开 Tailscale 并填外网地址）。",
                 isFatal: false)
         case .cannotConnectToHost:
             return ScreenFrameFailure(
                 statusCode: nil, requestURL: url, shortReason: "连不上主机",
-                message: "连不上 \(host)：地址能到但端口没人应答，电脑上的中枢多半没启动，或端口填错了。",
+                message: "连不上 \(host)：地址能到但端口没人应答，电脑上的中枢多半没启动，或端口填错了。（URLError \(error.code.rawValue)）",
                 isFatal: false)
         case .cannotFindHost, .dnsLookupFailed:
             return ScreenFrameFailure(
@@ -880,8 +961,13 @@ final class HubStore: ObservableObject {
         case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed:
             return ScreenFrameFailure(
                 statusCode: nil, requestURL: url, shortReason: "手机没网",
-                message: "手机当前没网或网络断了（\(error.localizedDescription)）。连上 Wi-Fi/蜂窝数据再试。",
+                message: "手机当前没网或网络断了（\(error.localizedDescription)，URLError \(error.code.rawValue)）。连上 Wi-Fi/蜂窝数据再试；LiveContainer 里还要确认宿主 App 的本地网络权限开着。",
                 isFatal: false)
+        case .appTransportSecurityRequiresSecureConnection:
+            return ScreenFrameFailure(
+                statusCode: nil, requestURL: url, shortReason: "明文被拦",
+                message: "明文 HTTP 被系统拦了（URLError \(error.code.rawValue)）：在 LiveContainer 里运行时用的是宿主 App 的网络权限，本 App 的 Info.plist 不生效。给宿主 App 开本地网络权限，或换宿主/自签安装。",
+                isFatal: true)
         case .secureConnectionFailed, .serverCertificateUntrusted,
              .serverCertificateHasBadDate, .serverCertificateNotYetValid,
              .serverCertificateHasUnknownRoot:

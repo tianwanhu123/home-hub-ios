@@ -3,7 +3,8 @@ import SwiftUI
 // MARK: - 设置（主列表紧凑，配置进二级页）
 //
 // 主页只留：连接状态、中枢连接（二级：局域网/外网地址）、
-// 剪贴板同步（二级：开关/状态）、重新配对、解除配对、关于。
+// 剪贴板（二级：自动同步开关+内容列表，复用 ClipboardView）、
+// 重新配对、解除配对、关于。剪贴板不占底部 Tab。
 
 struct SettingsView: View {
     @EnvironmentObject var store: HubStore
@@ -30,11 +31,13 @@ struct SettingsView: View {
                                     subtitle: store.activeAddressDescription)
                     }
                     NavigationLink {
-                        ClipboardSyncSettingsView()
+                        ClipboardView()
                     } label: {
                         settingsRow(icon: "doc.on.clipboard.fill", color: .purple,
-                                    title: "剪贴板同步",
-                                    subtitle: store.clipAutoSync ? "自动同步已开" : "已关")
+                                    title: "剪贴板",
+                                    subtitle: (store.clipAutoSync
+                                               ? "自动同步已开" : "自动同步已关")
+                                        + " · 共 \(store.clipHistoryTotal) 条")
                     }
                 }
 
@@ -195,40 +198,3 @@ struct HubConnectionSettingsView: View {
     }
 }
 
-// MARK: - 二级页：剪贴板同步设置
-
-struct ClipboardSyncSettingsView: View {
-    @EnvironmentObject var store: HubStore
-
-    var body: some View {
-        Form {
-            Section {
-                Toggle("自动同步", isOn: $store.clipAutoSync)
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(store.clipAutoSync && store.connected ? .green : .secondary)
-                        .frame(width: 9, height: 9)
-                    Text(store.clipSyncStatus)
-                        .font(.subheadline).foregroundStyle(.secondary)
-                }
-                LabeledContent("历史记录", value: "共 \(store.clipHistoryTotal) 条")
-                Button {
-                    store.clipboardForeground()
-                    store.showToast("已立即同步一次")
-                } label: {
-                    Label("立即同步一次", systemImage: "arrow.triangle.2.circlepath")
-                }
-                .disabled(!store.clipAutoSync || !store.isPaired)
-            } footer: {
-                Text("打开 App 或切回前台时自动双向同步：手机复制的到电脑，电脑复制的到手机。iOS 不允许后台读写剪贴板，所以不在后台偷偷同步。历史记录在「剪贴板」页查看，点一条恢复到电脑。")
-            }
-        }
-        .navigationTitle("剪贴板同步")
-        .navigationBarTitleDisplayMode(.inline)
-        .task {
-            if store.clipHistoryTotal == 0 {
-                await store.reloadClipHistory()
-            }
-        }
-    }
-}

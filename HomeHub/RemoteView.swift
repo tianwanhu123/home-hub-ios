@@ -98,7 +98,12 @@ final class RemoteStream: ObservableObject {
     private var etag: String? = nil
     private var seqCounter = 0
     private var appliedSeq = 0
-    private var inFlight = 0
+    private var inFlightIDs: Set<UUID> = []
+    private var inFlight: Int { inFlightIDs.count }
+    private weak var storeRef: HubStore? = nil
+    private var endpointOverride: HubEndpoint? = nil  // 连败时轮换局域网/外网
+    private var lastRecoveryAt = Date.distantPast     // 上次触发重新发现中枢
+    private var lastCompletionAt = Date()             // 看门狗：在途请求全卡死时重置
     private var fails = 0
     private var successCount = 0
     private var nextSlot = Date()
@@ -118,7 +123,11 @@ final class RemoteStream: ObservableObject {
         etag = nil
         seqCounter = 0
         appliedSeq = 0
-        inFlight = 0
+        inFlightIDs = []
+        storeRef = store
+        endpointOverride = nil
+        lastRecoveryAt = Date.distantPast
+        lastCompletionAt = Date()
         fails = 0
         successCount = 0
         rttEMA = nil
@@ -171,6 +180,16 @@ final class RemoteStream: ObservableObject {
                 nextSlot = now.addingTimeInterval(interval)
                 continue
             }
+            // 看门狗：在途请求超过 15 秒一个都没回来（连接卡死），
+            // 取消并清零在途计数，别让 inFlight 占满后永远不再发帧
+            if inFlight > 0, Date().timeIntervalSince(lastCompletionAt) > 15 {
+                for t in fetchTasks.values { t.cancel() }
+                fetchTasks = [:]
+                inFlightIDs = []
+                lastCompletionAt = Date()
+                nextSlot = Date()
+                diagLastRequest = "在途请求卡死已重置，重新拉帧"
+            }
             // 睡到下一个发帧时刻（最多 10ms 醒一次，204 提前回来能立刻补拉）
             let wait = nextSlot.timeIntervalSince(now)
             let sleepSec = wait > 0 ? min(wait, 0.01) : 0.003
@@ -185,13 +204,15 @@ final class RemoteStream: ObservableObject {
         if image == nil { diagAttempts = attempts }   // 连接阶段实时显示，连上后 1 秒同步一次
         let seq = seqCounter
         let sentEtag = etag
-        inFlight += 1
+        let endpoint = endpointOverride
         let t0 = Date()
         let id = UUID()
+        inFlightIDs.insert(id)
         let t = Task { [weak self] in
             do {
                 let result = try await store.screenFrame(
-                    scale: preset.scale, quality: preset.quality, etag: sentEtag)
+                    scale: preset.scale, quality: preset.quality,
+                    etag: sentEtag, endpoint: endpoint)
                 self?.handleSuccess(id: id, gen: gen, seq: seq, t0: t0,
                                     preset: preset, result: result)
             } catch {
@@ -205,7 +226,8 @@ final class RemoteStream: ObservableObject {
                                preset: RemotePreset, result: ScreenFrameResult) {
         fetchTasks[id] = nil
         guard gen == generation else { return }
-        inFlight = max(0, inFlight - 1)
+        inFlightIDs.remove(id)
+        lastCompletionAt = Date()
         let rtt = Date().timeIntervalSince(t0)
         diagLastRTTMs = Int(rtt * 1000)
         updateDiagAddress(from: result.requestURL)
@@ -285,10 +307,13 @@ final class RemoteStream: ObservableObject {
                                inFlightAlreadyReleased: Bool = false) {
         fetchTasks[id] = nil
         guard gen == generation else { return }
+        // 先释放在途计数再判取消：旧版取消时直接 return，inFlight 泄漏
+        // 占满名额后 runLoop 永远不再发帧（黑屏且无报错）
+        if !inFlightAlreadyReleased { inFlightIDs.remove(id) }
+        lastCompletionAt = Date()
         // 自己取消的（切 Tab/手动停止/换档位）不算失败、不报错
         if error is CancellationError { return }
         if let urlError = error as? URLError, urlError.code == .cancelled { return }
-        if !inFlightAlreadyReleased { inFlight = max(0, inFlight - 1) }
         fails += 1
         diagFails = fails
         diagLastRTTMs = Int(Date().timeIntervalSince(t0) * 1000)
@@ -304,18 +329,28 @@ final class RemoteStream: ObservableObject {
             updateDiagAddress(from: url)
         }
 
-        if failure?.isFatal == true || fails >= 5 {
-            // 401/501/403/404 重试也没用，立刻停并说清；其余连败 5 次停
-            isRunning = false
-            statusText = "已断开（\(short)）"
-            generation += 1
-            task?.cancel()
-            task = nil
-            for t in fetchTasks.values { t.cancel() }
-            fetchTasks = [:]
-        } else {
-            statusText = "连接失败（\(short)），重试中 \(fails)/5"
-            nextSlot = Date().addingTimeInterval(0.5)   // 失败退避，不猛打
+        // 永不放弃（旧版连败 5 次/401/501 就停死，是「苹果端不能远程」
+        // 的主因：电脑 IP 变了、锁屏、会话过期都会一次判死刑，之后
+        // 用户解锁/重配对/回家了画面也不会自己回来）。现在退避重试：
+        // 401/501 等慢重试（3 秒），其余 0.5→1→2→3 秒；连败每 3 次
+        // 轮换局域网/外网地址；连败满 3 次且距上次 15 秒，触发
+        // checkStatus 重新探两个地址+局域网发现（电脑 IP 变了能找回）。
+        let delay: Double = failure?.isFatal == true ? 3
+            : min(0.5 * pow(2.0, Double(min(fails - 1, 3))), 3)
+        statusText = "连不上（\(short)），\(Int(delay)) 秒后第 \(fails + 1) 次重试"
+        nextSlot = Date().addingTimeInterval(delay)
+        if let store = storeRef {
+            if fails % 3 == 0, store.endpointCandidates.count > 1 {
+                let current = endpointOverride ?? store.currentEndpoint
+                endpointOverride = current.other
+                store.activeEndpoint = current.other
+                etag = nil   // 换了主机，旧 ETag 作废
+                diagAddress = "已切到\(current.other.label) \(store.savedAddress(for: current.other))" + diagSessionSuffix
+            }
+            if fails >= 3, Date().timeIntervalSince(lastRecoveryAt) > 15 {
+                lastRecoveryAt = Date()
+                Task { await store.checkStatus() }
+            }
         }
     }
 
@@ -405,6 +440,7 @@ struct RemoteTouchEvent {
     var phase: Phase
     var point: CGPoint       // 所有活动触点的中心
     var activeCount: Int     // 当前还按着的手指数
+    var pinchDistance: CGFloat? = nil  // 双指间距（缩放手势用）
 }
 
 struct RemoteTouchSurface: UIViewRepresentable {
@@ -447,6 +483,12 @@ final class RemoteTouchUIView: UIView {
                        y: sum.y / CGFloat(touches.count))
     }
 
+    private func pinchDistance(of touches: Set<UITouch>) -> CGFloat? {
+        let pts = touches.map { $0.location(in: self) }
+        guard pts.count >= 2 else { return nil }
+        return hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y)
+    }
+
     private func activeTouches(_ event: UIEvent?) -> Set<UITouch> {
         Set((event?.allTouches ?? Set<UITouch>()).filter {
             $0.phase == .began || $0.phase == .moved || $0.phase == .stationary
@@ -458,7 +500,8 @@ final class RemoteTouchUIView: UIView {
         onEvent?(RemoteTouchEvent(
             phase: .began,
             point: centroid(of: active.isEmpty ? touches : active),
-            activeCount: max(active.count, touches.count)))
+            activeCount: max(active.count, touches.count),
+            pinchDistance: pinchDistance(of: active)))
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -466,7 +509,8 @@ final class RemoteTouchUIView: UIView {
         guard !active.isEmpty else { return }
         onEvent?(RemoteTouchEvent(phase: .moved,
                                   point: centroid(of: active),
-                                  activeCount: active.count))
+                                  activeCount: active.count,
+                                  pinchDistance: pinchDistance(of: active)))
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -524,15 +568,17 @@ private struct PendingPowerAction {
     let title: String
 }
 
-// MARK: - 远程页
+// MARK: - 远程页（UU 远程式布局）
 //
-// 横竖屏键盘策略（用户定）：
-// - 竖屏：底部输入栏直接展开，点输入框就能打字（不自动弹键盘挡画面）。
-// - 横屏：底部只留一条紧凑栏（画面尽量大），点「键盘打字」才展开输入
-//   并调出系统键盘；点「收起」收回紧凑栏。电脑按键同理点开才占地方。
-// 全屏与普通页共用同一套底部栏，按当前宽高判断横竖屏。
+// 全屏画面为主：无顶部控制行、无教程文字、Tab 栏隐藏；
+// 右边缘小圆点呼出侧边栏（画质/键盘切换/截屏/媒体/电源/诊断/退出）；
+// 底部中间放大按钮 1x/1.5x/2x，双指捏合缩放、放大后拖动平移；
+// 竖屏底部打字直接展开，横屏点悬浮键盘键调出键盘面板；
+// 进页自动连接，点画面也能连，连续失败退避重试+切地址+重新发现，永不停死。
 
 struct RemoteView: View {
+    /// 侧边栏「退出远程」回共享页/首页（远程页隐藏 Tab 栏，靠它离开）
+    var onExit: () -> Void = {}
     @EnvironmentObject var store: HubStore
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var stream = RemoteStream()
@@ -543,8 +589,19 @@ struct RemoteView: View {
     @State private var preset: RemotePreset = .hd
     @State private var keyboardMode: RemoteKeyboardMode = .local
     @State private var landscapeKeyboardExpanded = false
-    @State private var showFullscreen = false
     @State private var userStopped = false
+    @State private var sidebarOpen = false
+    @State private var showDiag = false
+    // 缩放/平移（UU 式）：按钮 1x/1.5x/2x 切换，双指捏合任意缩放，
+    // 放大后单指拖动平移画面（点按仍是点击，长按仍是右键）
+    @State private var zoom: CGFloat = 1
+    @State private var pan: CGPoint = .zero
+    @State private var pinchStartDist: CGFloat? = nil
+    @State private var pinchStartZoom: CGFloat = 1
+    @State private var pinchActive = false
+    @State private var panStart: CGPoint = .zero
+    @State private var isPanning = false
+    @State private var deferredDown = false  // 放大时按下先不发 down，区分平移/点击
     @State private var pendingPower: PendingPowerAction? = nil
     @State private var systemStatus: SystemStatusResponse? = nil
     @State private var systemStatusFailed = false
@@ -579,151 +636,345 @@ struct RemoteView: View {
     var body: some View {
         GeometryReader { geo in
             let isLandscape = Self.isLandscape(geo.size)
-            NavigationStack {
-                ScrollView {
-                    VStack(spacing: 10) {
-                        controlRow
-                        screenArea
-                            .frame(height: isLandscape ? 230 : 320)
-                        statusRow
-                        computerStatusRow
-                        if stream.isRunning, let hint = stream.hintText,
-                           let lower = preset.lower {
-                            hintRow(hint: hint, lower: lower)
-                        }
-                        if !isLandscape {
-                            Text("点按左键 · 连点双击 · 长按/双指点按右键 · 滑动拖拽 · 双指滑动滚轮")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        mediaRow
-                        powerScreenshotRow
-                        diagPanel
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                }
-                // 底部栏：竖屏输入直接展开；横屏紧凑一条，点键盘才展开
-                .safeAreaInset(edge: .bottom) { bottomBar(isLandscape: isLandscape) }
-                .navigationTitle("远程桌面")
-                .navigationBarTitleDisplayMode(.inline)
-                .dismissKeyboardToolbar()
-                .fullScreenCover(isPresented: $showFullscreen) { fullscreenView }
-                .confirmationDialog(
-                    pendingPower.map { "确定要\($0.title)电脑吗？" } ?? "",
-                    isPresented: Binding(get: { pendingPower != nil },
-                                         set: { if !$0 { pendingPower = nil } }),
-                    titleVisibility: .visible
-                ) {
-                    if let pending = pendingPower {
-                        Button(pending.title, role: .destructive) {
-                            runPower(pending.action, title: pending.title)
-                            pendingPower = nil
-                        }
-                    }
-                    Button("取消", role: .cancel) { pendingPower = nil }
-                }
-                .onAppear {
-                    let s = store
-                    ops.onError = { message in s.showToast(message) }
-                    typeEngine.store = store
-                    if !stream.isRunning, !userStopped, store.isPaired {
-                        startStream()   // 进远程页自动连，不用先点开始
-                    }
-                    Task { await loadSystemStatus() }
-                }
-                .onChange(of: preset) { _ in
-                    if stream.isRunning { startStream() }   // 换档位重启流生效
-                }
-                .onChange(of: isLandscape) { landscape in
-                    // 转横屏默认收起键盘栏让画面大；正在打字（有组字/未上屏）
-                    // 时不打断。转竖屏输入栏直接展开。
-                    if landscape, !typeEngine.composing, typeEngine.text.isEmpty {
-                        landscapeKeyboardExpanded = false
+            ZStack {
+                Color.black.ignoresSafeArea()
+                VStack(spacing: 0) {
+                    screenArea
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if !isLandscape {
+                        // 竖屏底部打字直接展开
+                        bottomBar(isLandscape: false)
                     }
                 }
-                .onChange(of: scenePhase) { phase in
-                    if phase == .background {
-                        releasePressIfNeeded()
-                        stream.stop()
+                .ignoresSafeArea(.container, edges: isLandscape ? .all : [])
+                if isLandscape && landscapeKeyboardExpanded {
+                    // 横屏键盘面板从底部调出，盖在画面下沿
+                    VStack(spacing: 0) {
+                        Spacer()
+                        bottomBar(isLandscape: true)
                     }
                 }
-                .onDisappear {
-                    // 切走 Tab 就停流省流量，回来自动重连（手动停过除外）；
-                    // 全屏打开时本页不消失，流不断
-                    if !showFullscreen {
-                        releasePressIfNeeded()
-                        stream.stop()
-                        longPressTask?.cancel()
+                statusChip
+                zoomButton(isLandscape: isLandscape)
+                if isLandscape && !landscapeKeyboardExpanded {
+                    landscapeKeyboardButton
+                }
+                sidebarDot
+                if sidebarOpen { sidebar(isLandscape: isLandscape) }
+                if showDiag { diagOverlay }
+            }
+            .dismissKeyboardToolbar()
+            .confirmationDialog(
+                pendingPower.map { "确定要\($0.title)电脑吗？" } ?? "",
+                isPresented: Binding(get: { pendingPower != nil },
+                                     set: { if !$0 { pendingPower = nil } }),
+                titleVisibility: .visible
+            ) {
+                if let pending = pendingPower {
+                    Button(pending.title, role: .destructive) {
+                        runPower(pending.action, title: pending.title)
+                        pendingPower = nil
                     }
+                }
+                Button("取消", role: .cancel) { pendingPower = nil }
+            }
+            .onAppear {
+                let s = store
+                ops.onError = { message in s.showToast(message) }
+                typeEngine.store = store
+                userStopped = false
+                if !stream.isRunning, store.isPaired {
+                    startStream()   // 进远程页自动连，不用点开始
+                }
+                Task { await loadSystemStatus() }
+            }
+            .onChange(of: preset) { _ in
+                if stream.isRunning { startStream() }   // 换档位重启流生效
+            }
+            .onChange(of: store.session) { _ in
+                // 在设置里重新配对后回来/会话变化：立刻用新会话重连
+                if store.isPaired { userStopped = false; startStream() }
+            }
+            .onChange(of: isLandscape) { landscape in
+                if landscape, !typeEngine.composing, typeEngine.text.isEmpty {
+                    landscapeKeyboardExpanded = false
                 }
             }
-        }
-    }
-
-    // MARK: 单独全屏（横屏竖屏都行：画面占满剩余空间，底部栏不变）
-
-    private var fullscreenView: some View {
-        GeometryReader { geo in
-        VStack(spacing: 0) {
-            screenArea
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .overlay(alignment: .topTrailing) {
-                    Button {
-                        showFullscreen = false
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.title)
-                            .foregroundStyle(.white.opacity(0.85))
-                            .shadow(radius: 4)
-                    }
-                    .padding(14)
-                    .accessibilityLabel("退出全屏")
-                }
-            bottomBar(isLandscape: Self.isLandscape(geo.size))
-        }
-        .background(Color.black)
-        .statusBarHidden(true)
-        }
-    }
-
-    // MARK: 控制行：画质档位 + 开始/停止
-
-    private var controlRow: some View {
-        HStack(spacing: 10) {
-            Picker("画质", selection: $preset) {
-                ForEach(RemotePreset.allCases, id: \.self) { p in
-                    Text(p.rawValue).tag(p)
-                }
-            }
-            .pickerStyle(.segmented)
-
-            Button {
-                if stream.isRunning {
-                    userStopped = true
+            .onChange(of: scenePhase) { phase in
+                if phase == .background {
                     releasePressIfNeeded()
                     stream.stop()
-                } else {
-                    userStopped = false
-                    startStream()
+                } else if phase == .active, !stream.isRunning,
+                          !userStopped, store.isPaired {
+                    startStream()   // 回前台自动重连
                 }
-            } label: {
-                Label(stream.isRunning ? "停止" : "开始",
-                      systemImage: stream.isRunning ? "stop.fill" : "play.fill")
-                    .frame(width: 58)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(stream.isRunning ? .red : .accentColor)
-
-            Button {
-                ensureRunning()
-                showFullscreen = true
-            } label: {
-                Label("全屏", systemImage: "arrow.up.left.and.arrow.down.right")
-                    .frame(width: 58)
+            .onDisappear {
+                releasePressIfNeeded()
+                stream.stop()
+                longPressTask?.cancel()
             }
-            .buttonStyle(.bordered)
-            .accessibilityLabel("远程桌面全屏")
         }
+    }
+
+    // MARK: UU 式悬浮件：状态芯片 / 缩放按钮 / 横屏键盘键 / 侧边栏
+
+    /// 左上角小芯片：连接状态+帧率+延迟+帧数，点开诊断详情
+    private var statusChip: some View {
+        VStack {
+            HStack {
+                Button { showDiag.toggle() } label: {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(stream.image != nil && stream.errorText == nil
+                                  ? Color.green
+                                  : stream.isRunning ? Color.orange : Color.red)
+                            .frame(width: 8, height: 8)
+                        Text(statusChipText)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(Color.black.opacity(0.55), in: Capsule())
+                }
+                Spacer()
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 10).padding(.vertical, 8)
+    }
+
+    private var statusChipText: String {
+        var parts = [stream.statusText]
+        if stream.image != nil {
+            parts.append("\(Int(stream.actualFPS.rounded())) fps")
+            if stream.latencyMs > 0 { parts.append("\(stream.latencyMs) ms") }
+            parts.append("\(stream.frameCount) 帧")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    /// 底部中间放大按钮：1x → 1.5x → 2x 循环
+    private func zoomButton(isLandscape: Bool) -> some View {
+        VStack {
+            Spacer()
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    if zoom < 1.25 { zoom = 1.5 }
+                    else if zoom < 1.75 { zoom = 2 }
+                    else { zoom = 1; pan = .zero }
+                }
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            } label: {
+                Label(zoomLabel, systemImage: "magnifyingglass")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12).padding(.vertical, 7)
+                    .background(Color.black.opacity(0.55), in: Capsule())
+            }
+            .accessibilityLabel("放大画面，当前 \(zoomLabel)")
+        }
+        .padding(.bottom, isLandscape ? 16 : 122)
+    }
+
+    private var zoomLabel: String {
+        zoom == 1 ? "1x" : String(format: "%.1fx", Double(zoom))
+    }
+
+    private var landscapeKeyboardButton: some View {
+        VStack {
+            Spacer()
+            HStack {
+                Spacer()
+                Button {
+                    keyboardMode = .local
+                    landscapeKeyboardExpanded = true
+                    typeEngine.focus()
+                } label: {
+                    Image(systemName: "keyboard.fill")
+                        .font(.title3)
+                        .foregroundStyle(.white)
+                        .padding(12)
+                        .background(Color.black.opacity(0.55), in: Circle())
+                }
+                .accessibilityLabel("调出键盘")
+            }
+        }
+        .padding(16)
+    }
+
+    /// 右边缘中间小圆点（UU 式）：平时只露这一点，点呼出侧边栏
+    private var sidebarDot: some View {
+        HStack {
+            Spacer()
+            Button {
+                withAnimation(.easeInOut(duration: 0.22)) { sidebarOpen.toggle() }
+                // 打开侧边栏时刷新电脑状态，别看进页时的旧数据
+                if sidebarOpen { Task { await loadSystemStatus() } }
+            } label: {
+                Capsule()
+                    .fill(Color.white.opacity(0.75))
+                    .frame(width: 6, height: 52)
+                    .shadow(radius: 3)
+                    .padding(.vertical, 14).padding(.leading, 14)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel(sidebarOpen ? "收起侧边栏" : "打开侧边栏")
+        }
+    }
+
+    private func sidebar(isLandscape: Bool) -> some View {
+        ZStack {
+            Color.black.opacity(0.25)
+                .ignoresSafeArea()
+                .onTapGesture {
+                    withAnimation(.easeInOut(duration: 0.22)) { sidebarOpen = false }
+                }
+            HStack {
+                Spacer()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        sidebarSection("连接") {
+                            Text(statusChipText)
+                                .font(.caption).foregroundStyle(.white)
+                            HStack(spacing: 8) {
+                                Button(stream.isRunning ? "停止" : "连接") {
+                                    if stream.isRunning {
+                                        userStopped = true
+                                        releasePressIfNeeded()
+                                        stream.stop()
+                                    } else {
+                                        userStopped = false
+                                        startStream()
+                                    }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(stream.isRunning ? .red : .accentColor)
+                                Button("重新连接") {
+                                    userStopped = false
+                                    startStream()
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                        sidebarSection("画质") {
+                            LazyVGrid(columns: [GridItem(.flexible()),
+                                                GridItem(.flexible())],
+                                      spacing: 8) {
+                                ForEach(RemotePreset.allCases, id: \.self) { p in
+                                    Button(p.rawValue) { preset = p }
+                                        .font(.subheadline.weight(
+                                            preset == p ? .bold : .regular))
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 8)
+                                        .background(preset == p
+                                            ? Color.accentColor
+                                            : Color.white.opacity(0.14),
+                                            in: RoundedRectangle(cornerRadius: 10))
+                                        .foregroundStyle(.white)
+                                }
+                            }
+                            if let hint = stream.hintText, let lower = preset.lower {
+                                Button("\(hint)，切到\(lower.rawValue)") {
+                                    preset = lower
+                                }
+                                .font(.caption).foregroundStyle(.orange)
+                            }
+                        }
+                        sidebarSection("键盘") {
+                            HStack(spacing: 8) {
+                                sidebarToggle("本机键盘", on: keyboardMode == .local) {
+                                    keyboardMode = .local
+                                    if isLandscape {
+                                        landscapeKeyboardExpanded = true
+                                    }
+                                    // 收起侧边栏露出底部打字栏，直接打字
+                                    withAnimation(.easeInOut(duration: 0.22)) {
+                                        sidebarOpen = false
+                                    }
+                                    typeEngine.focus()
+                                }
+                                sidebarToggle("电脑按键", on: keyboardMode == .pc) {
+                                    keyboardMode = .pc
+                                    if isLandscape {
+                                        landscapeKeyboardExpanded = true
+                                    }
+                                    withAnimation(.easeInOut(duration: 0.22)) {
+                                        sidebarOpen = false
+                                    }
+                                    typeEngine.dismissKeyboard()
+                                }
+                            }
+                        }
+                        sidebarSection("媒体") { mediaRow }
+                        sidebarSection("电源与截屏") { powerScreenshotRow }
+                        sidebarSection("电脑状态") {
+                            HStack(spacing: 6) {
+                                Text(computerStatusText)
+                                    .font(.caption).foregroundStyle(.white)
+                                    .lineLimit(2)
+                                Spacer()
+                                Button {
+                                    Task { await loadSystemStatus() }
+                                } label: {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.caption).foregroundStyle(.white)
+                                }
+                                .accessibilityLabel("刷新电脑状态")
+                            }
+                        }
+                        sidebarSection("诊断") { diagPanel }
+                        Text("点按左键 · 连点双击 · 长按/双指点按右键 · 滑动拖拽 · 双指滑动滚轮 · 双指捏合缩放，放大后拖动平移")
+                            .font(.caption2).foregroundStyle(.gray)
+                        Button(role: .destructive) {
+                            sidebarOpen = false
+                            onExit()
+                        } label: {
+                            Label("退出远程", systemImage: "xmark.circle.fill")
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    .padding(14)
+                }
+                .frame(width: 262)
+                .background(.ultraThinMaterial)
+                .environment(\.colorScheme, .dark)
+            }
+        }
+        .transition(.move(edge: .trailing).combined(with: .opacity))
+    }
+
+    private func sidebarSection<Content: View>(
+        _ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(title)
+                .font(.caption.weight(.semibold)).foregroundStyle(.gray)
+            content()
+        }
+    }
+
+    private func sidebarToggle(_ title: String, on: Bool,
+                               action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
+            .font(.subheadline.weight(on ? .bold : .regular))
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+            .background(on ? Color.accentColor : Color.white.opacity(0.14),
+                        in: RoundedRectangle(cornerRadius: 10))
+            .foregroundStyle(.white)
+    }
+
+    private var diagOverlay: some View {
+        VStack {
+            Spacer()
+            diagPanel
+                .padding(.horizontal, 12)
+                .padding(.bottom, 64)
+        }
+        .onTapGesture { showDiag = false }
     }
 
     private func startStream() {
@@ -743,13 +994,14 @@ struct RemoteView: View {
     private var screenArea: some View {
         GeometryReader { geo in
             ZStack {
-                RoundedRectangle(cornerRadius: 16)
-                    .fill(Color.black)
+                Color.black
                 if let img = stream.image {
                     Image(uiImage: img)
                         .resizable()
                         .scaledToFit()
                         .frame(width: geo.size.width, height: geo.size.height)
+                        .scaleEffect(zoom)
+                        .offset(x: pan.x, y: pan.y)
                 } else {
                     // 黑屏必须说清为什么：错误原文 + 连的地址 + 等了多久/第几次请求
                     VStack(spacing: 8) {
@@ -766,9 +1018,10 @@ struct RemoteView: View {
                                 .font(.subheadline).foregroundStyle(.white)
                                 .multilineTextAlignment(.center)
                             Text(stream.isRunning
-                                 ? "正在自动重试（\(stream.diagFails)/5）…"
+                                 ? "正在自动重试（已连败 \(stream.diagFails) 次，会自动切地址/重新找中枢）…"
                                  : "点画面重新连接")
                                 .font(.footnote).foregroundStyle(.gray)
+                                .multilineTextAlignment(.center)
                         } else {
                             Text(stream.isRunning ? "正在连接电脑画面…"
                                                   : "点这里自动开始，看电脑屏幕")
@@ -779,6 +1032,9 @@ struct RemoteView: View {
                             }
                         }
                         Text(stream.diagAddress)
+                            .font(.caption).foregroundStyle(.gray)
+                            .multilineTextAlignment(.center)
+                        Text("最近帧请求：\(stream.diagLastRequest) · 共 \(stream.diagAttempts) 次 · 已收到 \(stream.frameCount) 帧")
                             .font(.caption).foregroundStyle(.gray)
                             .multilineTextAlignment(.center)
                     }
@@ -792,10 +1048,8 @@ struct RemoteView: View {
                 .frame(width: geo.size.width, height: geo.size.height)
                 actionChip
             }
-            .clipShape(RoundedRectangle(cornerRadius: 16))
+            .clipped()
         }
-        .frame(maxHeight: .infinity)
-        .frame(minHeight: 200)
     }
 
     @ViewBuilder
@@ -863,18 +1117,29 @@ struct RemoteView: View {
         }
     }
 
-    /// 容器坐标 → 画面比例坐标（扣掉 scaledToFit 的黑边），夹到 0-1
+    private func clampPan(_ p: CGPoint, size: CGSize) -> CGPoint {
+        let maxX = size.width * (zoom - 1) / 2 + 40
+        let maxY = size.height * (zoom - 1) / 2 + 40
+        return CGPoint(x: min(maxX, max(-maxX, p.x)),
+                       y: min(maxY, max(-maxY, p.y)))
+    }
+
+    /// 容器坐标 → 画面比例坐标（逆缩放/平移 + 扣掉 scaledToFit 黑边），夹到 0-1
     private func ratio(for point: CGPoint, in size: CGSize) -> CGPoint {
         let imgSize = stream.image?.size ?? CGSize(width: 16, height: 9)
         guard imgSize.width > 0, imgSize.height > 0,
               size.width > 0, size.height > 0 else { return CGPoint(x: 0.5, y: 0.5) }
+        // 先逆缩放/平移（画面以容器中心为锚 scaleEffect(zoom)+offset(pan)）
+        let cx = size.width / 2, cy = size.height / 2
+        let ux = cx + (point.x - cx - pan.x) / zoom
+        let uy = cy + (point.y - cy - pan.y) / zoom
         let scale = min(size.width / imgSize.width, size.height / imgSize.height)
         let dispW = imgSize.width * scale
         let dispH = imgSize.height * scale
         let ox = (size.width - dispW) / 2
         let oy = (size.height - dispH) / 2
-        return CGPoint(x: min(1, max(0, (point.x - ox) / dispW)),
-                       y: min(1, max(0, (point.y - oy) / dispH)))
+        return CGPoint(x: min(1, max(0, (ux - ox) / dispW)),
+                       y: min(1, max(0, (uy - oy) / dispH)))
     }
 
     // MARK: 触摸状态机
@@ -884,17 +1149,17 @@ struct RemoteView: View {
         case .began:
             if !touchActive {
                 if event.activeCount >= 2 {
-                    beginTwoFinger(point: event.point, size: size, hadDown: false)
+                    beginTwoFinger(point: event.point, size: size, hadDown: false, pinch: event.pinchDistance)
                 } else {
                     beginSingle(point: event.point, size: size)
                 }
             } else if event.activeCount >= 2, maxTouchCount < 2 {
-                beginTwoFinger(point: event.point, size: size, hadDown: downSent)
+                beginTwoFinger(point: event.point, size: size, hadDown: downSent, pinch: event.pinchDistance)
             }
         case .moved:
             guard touchActive else { return }
             if maxTouchCount >= 2 {
-                twoFingerMoved(point: event.point, size: size)
+                twoFingerMoved(point: event.point, size: size, pinch: event.pinchDistance)
             } else {
                 singleMoved(point: event.point, size: size)
             }
@@ -914,6 +1179,8 @@ struct RemoteView: View {
 
     private func beginSingle(point: CGPoint, size: CGSize) {
         ensureRunning()
+        // 还没画面时点按只负责（重）连接，不往电脑发鼠标按下
+        guard stream.image != nil else { return }
         touchActive = true
         maxTouchCount = 1
         pressStartPoint = point
@@ -927,6 +1194,11 @@ struct RemoteView: View {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         scheduleLongPress(id: pressID, point: point, size: size)
 
+        panStart = pan
+        isPanning = false
+        // 放大时先不发 down：拖动是平移画面，松手没动才补点击
+        deferredDown = zoom > 1.01
+        if deferredDown { downSent = false; return }
         // 真按下：立刻发 down，拖窗口/按住不放都跟手
         let r = ratio(for: point, in: size)
         lastRatio = r
@@ -953,6 +1225,14 @@ struct RemoteView: View {
             longPressTask?.cancel()   // 动了就是拖拽，不再判长按
         }
         guard pressMoved else { return }
+        if deferredDown, let start = pressStartPoint {
+            // 放大拖动 = 平移画面，不发鼠标移动
+            isPanning = true
+            pan = clampPan(CGPoint(x: panStart.x + point.x - start.x,
+                                   y: panStart.y + point.y - start.y),
+                           size: size)
+            return
+        }
         let r = ratio(for: point, in: size)
         lastRatio = r
         // 节流约 60 次/秒发 move，队列里只保留最新位置
@@ -970,10 +1250,14 @@ struct RemoteView: View {
         }
     }
 
-    private func beginTwoFinger(point: CGPoint, size: CGSize, hadDown: Bool) {
+    private func beginTwoFinger(point: CGPoint, size: CGSize, hadDown: Bool,
+                                pinch: CGFloat?) {
         ensureRunning()
         touchActive = true
         maxTouchCount = 2
+        pinchStartDist = pinch
+        pinchStartZoom = zoom
+        pinchActive = false
         longPressTask?.cancel()
         twoFingerStart = Date()
         twoFingerCentroid = point
@@ -996,7 +1280,7 @@ struct RemoteView: View {
         }
     }
 
-    private func twoFingerMoved(point: CGPoint, size: CGSize) {
+    private func twoFingerMoved(point: CGPoint, size: CGSize, pinch: CGFloat?) {
         pressCurrentPoint = point
         cursorPoint = point
         guard let last = twoFingerCentroid else {
@@ -1006,6 +1290,21 @@ struct RemoteView: View {
         let dx = point.x - last.x
         let dy = point.y - last.y
         twoFingerCentroid = point
+        // 双指间距明显变化 = 捏合缩放（盖过滚轮/右键判定）
+        if let pinch, let startDist = pinchStartDist, startDist > 10 {
+            let ratioChange = pinch / startDist
+            if pinchActive || ratioChange < 0.92 || ratioChange > 1.08 {
+                pinchActive = true
+                zoom = min(3, max(1, pinchStartZoom * ratioChange))
+                if zoom <= 1.01 { zoom = 1; pan = .zero }
+                else {
+                    pan = clampPan(CGPoint(x: pan.x + dx, y: pan.y + dy),
+                                   size: size)
+                }
+                return
+            }
+        }
+        if pinchActive { return }
         twoFingerTravel += abs(dx) + abs(dy)
         scrollAccum += dy
         let r = ratio(for: point, in: size)
@@ -1046,6 +1345,8 @@ struct RemoteView: View {
         let ex = Double(endRatio.x), ey = Double(endRatio.y)
 
         if wasTwoFinger {
+            // 捏合缩放结束，不补右键
+            if pinchActive { pinchActive = false; return }
             // 双指轻点 = 右键
             if !cancelled, let start = twoFingerStart,
                Date().timeIntervalSince(start) < 0.35, twoFingerTravel < 12 {
@@ -1060,6 +1361,7 @@ struct RemoteView: View {
         }
 
         if wasLongPress { return }   // 右键已在长按到时发出，松手不再补
+        if isPanning { isPanning = false; deferredDown = false; return }
 
         if cancelled {
             if downSent {
@@ -1092,8 +1394,14 @@ struct RemoteView: View {
                 } ?? false)
             lastTapAt = now
             lastTapPoint = point
+            let wasDeferred = deferredDown
+            deferredDown = false
             ops.enqueue(isDouble ? "已双击" : "已点击") {
-                if flag.failed {
+                if wasDeferred {
+                    // 放大时按下没发 down，点按直接补 click
+                    try await s.screenClick(x: ex, y: ey, button: "left",
+                                            isDouble: isDouble)
+                } else if flag.failed {
                     try await s.screenClick(x: ex, y: ey, button: "left",
                                             isDouble: isDouble)
                 } else {
@@ -1119,8 +1427,9 @@ struct RemoteView: View {
             let s = store
             let flag = downFlag
             let x = Double(r.x), y = Double(r.y)
+            let needUp = !deferredDown
             ops.enqueue("已右键") {
-                if !flag.failed {
+                if needUp, !flag.failed {
                     try? await s.screenUp(x: x, y: y, button: "left")
                 }
                 try await s.screenClick(x: x, y: y, button: "right",
@@ -1168,63 +1477,25 @@ struct RemoteView: View {
             } ?? "暂无")
             if let error = stream.errorText {
                 Text(error)
-                    .font(.caption).foregroundStyle(.red)
+                    .font(.caption).foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(8)
-        .background(Color(.secondarySystemBackground),
+        .background(Color.black.opacity(0.6),
                     in: RoundedRectangle(cornerRadius: 10))
     }
 
     private func diagLine(_ label: String, _ value: String) -> some View {
         HStack(alignment: .top, spacing: 6) {
             Text(label)
-                .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                .font(.caption.weight(.medium)).foregroundStyle(.gray)
                 .frame(width: 64, alignment: .leading)
             Text(value)
-                .font(.caption).foregroundStyle(.primary)
+                .font(.caption).foregroundStyle(.white)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
-        }
-    }
-
-    private var statusRow: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(stream.errorText != nil && !stream.isRunning ? Color.red
-                      : stream.isRunning && stream.image != nil ? Color.green
-                      : stream.isRunning ? Color.orange
-                      : Color.secondary)
-                .frame(width: 8, height: 8)
-            Text(stream.statusText)
-                .font(.subheadline).foregroundStyle(.secondary)
-            if stream.isRunning {
-                Text("\(Int(stream.actualFPS.rounded()))/\(preset.fps) fps")
-                    .font(.subheadline).foregroundStyle(.secondary)
-                if stream.latencyMs > 0 {
-                    Text("· \(stream.latencyMs) ms")
-                        .font(.subheadline).foregroundStyle(.secondary)
-                }
-            }
-            Spacer()
-            if stream.frameCount > 0 {
-                Text("\(stream.frameCount) 帧")
-                    .font(.subheadline).foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    private func hintRow(hint: String, lower: RemotePreset) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
-            Text(hint)
-                .font(.footnote).foregroundStyle(.secondary)
-            Button("切到\(lower.rawValue)") { preset = lower }
-                .font(.footnote.weight(.medium))
-            Spacer()
         }
     }
 
@@ -1233,34 +1504,7 @@ struct RemoteView: View {
     @ViewBuilder
     private func bottomBar(isLandscape: Bool) -> some View {
         if isLandscape && !landscapeKeyboardExpanded {
-            // 横屏紧凑栏：只占一条，画面最大；点键盘才展开输入+调出键盘
-            HStack(spacing: 8) {
-                Button {
-                    keyboardMode = .local
-                    landscapeKeyboardExpanded = true
-                    typeEngine.focus()
-                } label: {
-                    Label(typeEngine.text.isEmpty ? "键盘打字" : "继续打字",
-                          systemImage: "keyboard.fill")
-                        .font(.subheadline.weight(.medium))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                }
-                .buttonStyle(.borderedProminent)
-                Button {
-                    keyboardMode = .pc
-                    landscapeKeyboardExpanded = true
-                } label: {
-                    Label("电脑按键", systemImage: "command")
-                        .font(.subheadline)
-                        .padding(.vertical, 9)
-                }
-                .buttonStyle(.bordered)
-                realtimeStatusLabel
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(.ultraThinMaterial)
+            EmptyView()   // 横屏收起时只有悬浮键盘键，画面占满
         } else {
             VStack(spacing: 6) {
                 HStack(spacing: 8) {
@@ -1379,7 +1623,8 @@ struct RemoteView: View {
     // MARK: 媒体控制（原触控页搬过来）
 
     private var mediaRow: some View {
-        HStack(spacing: 8) {
+        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()),
+                            GridItem(.flexible())], spacing: 8) {
             mediaButton("上一首", "backward.fill", key: "media_prev")
             mediaButton("播放/暂停", "playpause.fill", key: "media_play_pause")
             mediaButton("下一首", "forward.fill", key: "media_next")
@@ -1408,7 +1653,8 @@ struct RemoteView: View {
     // MARK: 电源 + 电脑截屏
 
     private var powerScreenshotRow: some View {
-        HStack(spacing: 8) {
+        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()),
+                            GridItem(.flexible())], spacing: 8) {
             powerButton("截屏保存", "camera.fill", color: .primary) {
                 saveScreenshot()
             }
@@ -1460,23 +1706,6 @@ struct RemoteView: View {
     }
 
     // MARK: 电脑状态（保留，缩小成一行）
-
-    private var computerStatusRow: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "desktopcomputer")
-                .font(.caption).foregroundStyle(.secondary)
-            Text(computerStatusText)
-                .font(.caption).foregroundStyle(.secondary)
-                .lineLimit(1)
-            Spacer()
-            Button {
-                Task { await loadSystemStatus() }
-            } label: {
-                Image(systemName: "arrow.clockwise").font(.caption)
-            }
-            .accessibilityLabel("刷新电脑状态")
-        }
-    }
 
     private var computerStatusText: String {
         guard let st = systemStatus else {
