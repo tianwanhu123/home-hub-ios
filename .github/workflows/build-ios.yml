@@ -12,6 +12,36 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # 内置 Tailscale：Go 桥在 tsnet/tsbridge（vendored，见 tsnet/SYNC.md），
+      # gomobile bind 出 Tsbridge.xcframework，工程已链好
+      # （Frameworks/Tsbridge.xcframework + FRAMEWORK_SEARCH_PATHS）。
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: tsnet/go.mod
+          cache-dependency-path: tsnet/go.sum
+
+      - name: Install gomobile
+        # 版本与 tsnet/go.mod 里 golang.org/x/mobile 的间接依赖对齐
+        run: |
+          go install golang.org/x/mobile/cmd/gomobile@v0.0.0-20261210021432-8278c22f72ca
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Build Tsbridge.xcframework (gomobile bind)
+        run: |
+          gomobile init
+          mkdir -p Frameworks
+          cd tsnet
+          gomobile bind -target=ios -iosversion=16.0 \
+            -ldflags="-s -w" \
+            -o ../Frameworks/Tsbridge.xcframework ./tsbridge
+          cd ..
+          ls -lh Frameworks/Tsbridge.xcframework
+          # 把生成的头文件打进日志：Swift 侧调用名（TsbridgeStart 等）
+          # 对不上时先看这里
+          find Frameworks/Tsbridge.xcframework -name 'Tsbridge.h' \
+            -exec grep -h 'FOUNDATION_EXPORT' {} \; | head -20
+
       - name: Build (unsigned)
         run: |
           xcodebuild \
@@ -29,6 +59,7 @@ jobs:
         run: |
           APP=$(find build -name 'HomeHub.app' -type d | head -1)
           echo "App: $APP"
+          ls -lh "$APP/HomeHub"
           mkdir -p Payload
           cp -R "$APP" Payload/
           zip -qry HomeHub-unsigned.ipa Payload
