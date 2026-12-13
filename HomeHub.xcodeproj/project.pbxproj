@@ -19,6 +19,12 @@
 		AA0000000000000000000010 /* RemoteView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000012 /* RemoteView.swift */; };
 		AA0000000000000000000011 /* HubDiscovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000013 /* HubDiscovery.swift */; };
 		AA0000000000000000000012 /* MoreToolsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000014 /* MoreToolsView.swift */; };
+		AA0000000000000000000013 /* TailscaleBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000015 /* TailscaleBridge.swift */; };
+		AA0000000000000000000014 /* Tsbridge.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000016 /* Tsbridge.xcframework */; };
+		AA0000000000000000000015 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000017 /* Security.framework */; };
+		AA0000000000000000000016 /* SystemConfiguration.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000018 /* SystemConfiguration.framework */; };
+		AA0000000000000000000017 /* Network.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000019 /* Network.framework */; };
+		AA0000000000000000000018 /* libresolv.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000020 /* libresolv.tbd */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -36,6 +42,12 @@
 		BB0000000000000000000012 /* RemoteView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteView.swift; sourceTree = "<group>"; };
 		BB0000000000000000000013 /* HubDiscovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubDiscovery.swift; sourceTree = "<group>"; };
 		BB0000000000000000000014 /* MoreToolsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MoreToolsView.swift; sourceTree = "<group>"; };
+		BB0000000000000000000015 /* TailscaleBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TailscaleBridge.swift; sourceTree = "<group>"; };
+		BB0000000000000000000016 /* Tsbridge.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = Tsbridge.xcframework; path = Frameworks/Tsbridge.xcframework; sourceTree = "<group>"; };
+		BB0000000000000000000017 /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
+		BB0000000000000000000018 /* SystemConfiguration.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SystemConfiguration.framework; path = System/Library/Frameworks/SystemConfiguration.framework; sourceTree = SDKROOT; };
+		BB0000000000000000000019 /* Network.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Network.framework; path = System/Library/Frameworks/Network.framework; sourceTree = SDKROOT; };
+		BB0000000000000000000020 /* libresolv.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = libresolv.tbd; path = usr/lib/libresolv.tbd; sourceTree = SDKROOT; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -43,6 +55,11 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				AA0000000000000000000014 /* Tsbridge.xcframework in Frameworks */,
+				AA0000000000000000000015 /* Security.framework in Frameworks */,
+				AA0000000000000000000016 /* SystemConfiguration.framework in Frameworks */,
+				AA0000000000000000000017 /* Network.framework in Frameworks */,
+				AA0000000000000000000018 /* libresolv.tbd in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -53,6 +70,7 @@
 			isa = PBXGroup;
 			children = (
 				DD0000000000000000000002 /* HomeHub */,
+				BB0000000000000000000016 /* Tsbridge.xcframework */,
 				DD0000000000000000000003 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -71,6 +89,7 @@
 				BB0000000000000000000007 /* TVView.swift */,
 				BB0000000000000000000008 /* SettingsView.swift */,
 				BB0000000000000000000014 /* MoreToolsView.swift */,
+				BB0000000000000000000015 /* TailscaleBridge.swift */,
 				BB0000000000000000000009 /* Assets.xcassets */,
 				BB0000000000000000000010 /* Info.plist */,
 			);
@@ -165,6 +184,7 @@
 				AA0000000000000000000007 /* TVView.swift in Sources */,
 				AA0000000000000000000008 /* SettingsView.swift in Sources */,
 				AA0000000000000000000012 /* MoreToolsView.swift in Sources */,
+				AA0000000000000000000013 /* TailscaleBridge.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -197,6 +217,10 @@
 				CODE_SIGNING_ALLOWED = NO;
 				CODE_SIGNING_REQUIRED = NO;
 				CURRENT_PROJECT_VERSION = 6;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/Frameworks",
+				);
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = HomeHub/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
@@ -204,7 +228,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.5.1;
+				MARKETING_VERSION = 1.5.2;
 				PRODUCT_BUNDLE_IDENTIFIER = cc.homehub.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;
@@ -222,6 +246,10 @@
 				CODE_SIGNING_ALLOWED = NO;
 				CODE_SIGNING_REQUIRED = NO;
 				CURRENT_PROJECT_VERSION = 6;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/Frameworks",
+				);
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = HomeHub/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
@@ -229,7 +257,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.5.1;
+				MARKETING_VERSION = 1.5.2;
 				PRODUCT_BUNDLE_IDENTIFIER = cc.homehub.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;
