@@ -26,12 +26,29 @@ struct SettingsView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("中枢地址") {
+                    Button {
+                        Task { await store.discoverAndReconnect(manual: true) }
+                    } label: {
+                        if store.discovering {
+                            HStack {
+                                ProgressView()
+                                Text("正在查找中枢…")
+                            }
+                        } else {
+                            Label("自动查找中枢", systemImage: "antenna.radiowaves.left.and.right")
+                        }
+                    }
+                    .disabled(store.discovering)
+                    if let message = store.discoveryMessage {
+                        Text(message)
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                     TextField("如 192.168.1.10:8765 或 Tailscale 地址", text: $store.address)
                         .keyboardType(.URL)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                     TextField("设备名称", text: $store.deviceName)
-                    Text("家里填局域网 IP；出门在外填 Tailscale 地址，功能一样。")
+                    Text("电脑 IP 变了不用记：连不上时会自动在局域网里查找，找到后用原来的配对直接重连；也可以点上面按钮手动查找。找不到就手动填 IP。家里填局域网 IP，出门在外填 Tailscale 地址，功能一样。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("重新配对") {

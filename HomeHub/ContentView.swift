@@ -111,7 +111,7 @@ struct PairView: View {
                         .padding(.top, 40)
                     Text("家庭中枢")
                         .font(.largeTitle.bold())
-                    Text("回到家，连上共享。\n填中枢地址和配对码，一次配对，以后自动连。")
+                    Text("回到家，连上共享。\n点自动查找找到中枢，再填配对码，一次配对，以后自动连。")
                         .multilineTextAlignment(.center)
                         .foregroundStyle(.secondary)
 
@@ -130,6 +130,31 @@ struct PairView: View {
                     .padding(18)
                     .background(Color(.secondarySystemBackground),
                                 in: RoundedRectangle(cornerRadius: 18))
+
+                    Button {
+                        Task { await store.discoverAndReconnect(manual: true) }
+                    } label: {
+                        if store.discovering {
+                            HStack {
+                                ProgressView()
+                                Text("正在查找中枢…")
+                            }
+                            .frame(maxWidth: .infinity)
+                        } else {
+                            Label("自动查找中枢", systemImage: "antenna.radiowaves.left.and.right")
+                                .frame(maxWidth: .infinity)
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                    .disabled(store.discovering)
+
+                    if let message = store.discoveryMessage {
+                        Text(message)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
 
                     if let error = error {
                         Text(error).foregroundStyle(.red).font(.subheadline)

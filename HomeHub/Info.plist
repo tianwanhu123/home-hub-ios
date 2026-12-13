@@ -30,7 +30,7 @@
 		<true/>
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>连接家里的家庭中枢，访问共享空间、打字上电脑、控制电视。</string>
+	<string>连接家里的家庭中枢，访问共享空间、打字上电脑、控制电视；自动查找中枢时会在局域网内寻找它。</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>把照片和视频上传到家庭共享空间。</string>
 	<key>UIApplicationSceneManifest</key>

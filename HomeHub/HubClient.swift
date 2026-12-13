@@ -181,6 +181,10 @@ final class HubStore: ObservableObject {
     @Published var connected = false
     @Published var statusText = "未连接"
     @Published var toast: String? = nil
+    // 局域网自动发现（电脑 IP 变了自动找回，见 HubDiscovery.swift）
+    @Published var discovering = false
+    @Published var discoveryMessage: String? = nil
+    var lastAutoDiscoveryAt: Date? = nil
 
     // MARK: 剪贴板自动同步状态
     @AppStorage("hub_clip_auto") var clipAutoSync: Bool = true {
@@ -209,13 +213,15 @@ final class HubStore: ObservableObject {
     var clipLastText = ""
     var clipForegroundActive = false
 
-    var baseURL: URL? {
-        var a = address.trimmingCharacters(in: .whitespacesAndNewlines)
+    static func normalizedBase(_ raw: String) -> URL? {
+        var a = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if a.isEmpty { return nil }
         if !a.hasPrefix("http://") && !a.hasPrefix("https://") { a = "http://" + a }
         while a.hasSuffix("/") { a.removeLast() }
         return URL(string: a)
     }
+
+    var baseURL: URL? { Self.normalizedBase(address) }
 
     var isPaired: Bool { baseURL != nil && !session.isEmpty }
 
@@ -275,17 +281,107 @@ final class HubStore: ObservableObject {
         statusText = "已连接"
     }
 
+    /// 用已存 session 探某个地址的 /api/status（不改保存的地址）。
+    /// unauthorized=true 表示那台中枢应答了但 session 对不上（401）。
+    private func probeStatus(address candidate: String)
+        async -> (ok: Bool, unauthorized: Bool, status: StatusResponse?) {
+        guard let base = Self.normalizedBase(candidate),
+              let url = URL(string: base.absoluteString + "/api/status") else {
+            return (false, false, nil)
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 5
+        if !session.isEmpty { req.setValue(session, forHTTPHeaderField: "X-Session") }
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if code == 401 { return (false, true, nil) }
+            guard code == 200,
+                  let st = try? JSONDecoder().decode(StatusResponse.self, from: data),
+                  st.ok else { return (false, false, nil) }
+            return (true, false, st)
+        } catch {
+            return (false, false, nil)
+        }
+    }
+
+    private func applyConnected(_ st: StatusResponse?) {
+        connected = true
+        if let free = st?.disk_free_gb {
+            statusText = "已连接 · 剩余 \(String(format: "%.0f", free)) GB"
+        } else { statusText = "已连接" }
+    }
+
+    /// 启动/回前台/点重新检测时调用：先探保存的地址，连不上就自动
+    /// 在局域网里查找中枢（电脑 IP 变了的常见情况），找到且原
+    /// session 验证通过就更新地址直接重连，不用重新配对。
     func checkStatus() async {
         guard isPaired else { connected = false; statusText = "未配对"; return }
-        do {
-            let st: StatusResponse = try await send(try request("/api/status"), as: StatusResponse.self)
-            connected = true
-            if let free = st.disk_free_gb {
-                statusText = "已连接 · 剩余 \(String(format: "%.0f", free)) GB"
-            } else { statusText = "已连接" }
-        } catch {
-            connected = false
-            statusText = "连不上中枢"
+        if !connected { statusText = "正在连接中枢…" }
+        let probe = await probeStatus(address: address)
+        if probe.ok { applyConnected(probe.status); return }
+        if await discoverAndReconnect(manual: false) { return }
+        connected = false
+        statusText = "连不上中枢"
+    }
+
+    /// 自动查找中枢。manual=true 是用户点了「自动查找中枢」按钮；
+    /// 自动触发时 60 秒内只查一次，避免反复扫网段。
+    /// 返回 true 表示已找到并应用（配对页只填地址也算）。
+    @discardableResult
+    func discoverAndReconnect(manual: Bool) async -> Bool {
+        guard !discovering else { return false }
+        if !manual {
+            if let last = lastAutoDiscoveryAt,
+               Date().timeIntervalSince(last) < 60 { return false }
+            lastAutoDiscoveryAt = Date()
+        }
+        discovering = true
+        discoveryMessage = nil
+        if !connected && isPaired { statusText = "正在自动查找中枢…" }
+        let result = await Task.detached(priority: .userInitiated) {
+            HubDiscovery.discover()
+        }.value
+        discovering = false
+
+        switch result {
+        case .found(let hub):
+            if session.isEmpty {
+                // 还没配对：只把地址填好，等用户填配对码
+                address = hub.address
+                discoveryMessage = "已找到中枢 \(hub.host)，填配对码即可连接"
+                if manual { showToast("已找到中枢 \(hub.host)") }
+                return true
+            }
+            // 已配对：先用原 session 验证是自家中枢，再改保存的地址，
+            // 免得在别的 Wi-Fi 上找到别人的中枢把地址改错
+            let probe = await probeStatus(address: hub.address)
+            if probe.ok {
+                address = hub.address
+                applyConnected(probe.status)
+                discoveryMessage = "已找到中枢 \(hub.host)，已自动重连"
+                showToast("已自动找到中枢 \(hub.host)")
+                clipboardForeground()
+                return true
+            }
+            if probe.unauthorized && manual {
+                address = hub.address
+                connected = false
+                statusText = "会话失效，请重新配对"
+                discoveryMessage = "找到中枢 \(hub.host)，但原来的配对已失效，请在下面重新配对"
+            } else if probe.unauthorized {
+                discoveryMessage = "找到一台中枢（\(hub.host)）但配对对不上，没改动原地址"
+            } else {
+                discoveryMessage = "找到中枢 \(hub.host) 但连不上它的服务，没改动原地址"
+            }
+            if manual { showToast("找到中枢但没连上，看设置里的说明") }
+            return false
+        case .notFound(let broadcastDenied):
+            discoveryMessage = broadcastDenied
+                ? "没找到中枢：iOS 限制了广播查找，逐个询问本网段也没回应。确认手机和中枢连同一 Wi-Fi、中枢已启动，或在下面手动填 IP。"
+                : "没找到中枢。确认手机和中枢连同一 Wi-Fi、中枢已启动，或在下面手动填 IP。"
+            if manual { showToast("没找到中枢，请手动填 IP") }
+            return false
         }
     }
 
