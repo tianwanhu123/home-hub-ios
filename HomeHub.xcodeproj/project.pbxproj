@@ -12,7 +12,7 @@
 		AA0000000000000000000003 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000003 /* ContentView.swift */; };
 		AA0000000000000000000004 /* FilesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000004 /* FilesView.swift */; };
 		AA0000000000000000000005 /* TypeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000005 /* TypeView.swift */; };
-		AA0000000000000000000006 /* TouchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000006 /* TouchView.swift */; };
+		AA0000000000000000000006 /* ClipboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000006 /* ClipboardView.swift */; };
 		AA0000000000000000000007 /* TVView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000007 /* TVView.swift */; };
 		AA0000000000000000000008 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000008 /* SettingsView.swift */; };
 		AA0000000000000000000009 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000009 /* Assets.xcassets */; };
@@ -26,7 +26,7 @@
 		BB0000000000000000000003 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		BB0000000000000000000004 /* FilesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilesView.swift; sourceTree = "<group>"; };
 		BB0000000000000000000005 /* TypeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TypeView.swift; sourceTree = "<group>"; };
-		BB0000000000000000000006 /* TouchView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TouchView.swift; sourceTree = "<group>"; };
+		BB0000000000000000000006 /* ClipboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipboardView.swift; sourceTree = "<group>"; };
 		BB0000000000000000000007 /* TVView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TVView.swift; sourceTree = "<group>"; };
 		BB0000000000000000000008 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		BB0000000000000000000009 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
@@ -64,7 +64,7 @@
 				BB0000000000000000000003 /* ContentView.swift */,
 				BB0000000000000000000004 /* FilesView.swift */,
 				BB0000000000000000000005 /* TypeView.swift */,
-				BB0000000000000000000006 /* TouchView.swift */,
+				BB0000000000000000000006 /* ClipboardView.swift */,
 				BB0000000000000000000012 /* RemoteView.swift */,
 				BB0000000000000000000007 /* TVView.swift */,
 				BB0000000000000000000008 /* SettingsView.swift */,
@@ -157,7 +157,7 @@
 				AA0000000000000000000003 /* ContentView.swift in Sources */,
 				AA0000000000000000000004 /* FilesView.swift in Sources */,
 				AA0000000000000000000005 /* TypeView.swift in Sources */,
-				AA0000000000000000000006 /* TouchView.swift in Sources */,
+				AA0000000000000000000006 /* ClipboardView.swift in Sources */,
 				AA0000000000000000000010 /* RemoteView.swift in Sources */,
 				AA0000000000000000000007 /* TVView.swift in Sources */,
 				AA0000000000000000000008 /* SettingsView.swift in Sources */,
