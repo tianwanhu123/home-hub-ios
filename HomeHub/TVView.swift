@@ -275,7 +275,7 @@ struct HomeDevicesView: View {
             pairedDevices = lan.paired ?? pairedDevices
             store.showToast("搜索完成：局域网 \(lanDevices.count) 台")
         } catch {
-            error = error.localizedDescription
+            self.error = error.localizedDescription
         }
         scanning = false
         await load()
