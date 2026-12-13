@@ -91,10 +91,14 @@ struct ContentView: View {
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
-                tailscale.refresh()
+                // 回前台先恢复外网（后台久了 tsnet 被冻结失效，探不通
+                // 会自动整套重启）；重启变 Running 时上面的 onChange
+                // 会再 checkStatus，这里先探一轮局域网不等外网
+                tailscale.recoverOnForeground()
                 Task { await store.checkStatus() }
                 store.clipboardForeground()
             } else if phase == .background {
+                tailscale.noteBackground()
                 store.clipboardBackground()
             }
         }

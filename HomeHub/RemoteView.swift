@@ -2,6 +2,8 @@ import SwiftUI
 import UIKit
 
 // MARK: - 远程桌面（单帧轮询看屏 + 真拖拽/点按/双击/长按右键/双指滚轮/键盘）
+// 操作模式 UU 式二选一：触摸模式点哪跳哪；鼠标模式单指滑动相对移
+// 虚拟箭头光标（点按左键/长按松手右键/长按后滑动拖拽），@AppStorage 持久化。
 //
 // 操控电脑的东西全收在这一页（触控 Tab 已删）：画面可单独全屏；
 // 电脑键盘（按键网格）/本机键盘（手机输入法打字发送）可切换；
@@ -563,6 +565,31 @@ enum RemoteKeyboardMode: String, CaseIterable {
     case pc = "电脑按键"
 }
 
+/// UU 式操作模式：触摸=点哪跳哪（直接触控）；鼠标=触控板相对移动虚拟光标
+enum RemotePointerMode: String, CaseIterable {
+    case touch = "触摸模式"
+    case mouse = "鼠标模式"
+}
+
+/// 鼠标模式虚拟箭头光标（尖端在左上角；frame 18x24 时
+/// position 后 offset 半宽半高，尖端正对光标比例坐标）
+private struct MouseArrowShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let pts: [(CGFloat, CGFloat)] = [
+            (0, 0), (0, 0.82), (0.28, 0.62), (0.44, 0.96),
+            (0.60, 0.88), (0.45, 0.57), (0.80, 0.57),
+        ]
+        var path = Path()
+        for (i, p) in pts.enumerated() {
+            let pt = CGPoint(x: rect.minX + p.0 * rect.width,
+                             y: rect.minY + p.1 * rect.height)
+            if i == 0 { path.move(to: pt) } else { path.addLine(to: pt) }
+        }
+        path.closeSubpath()
+        return path
+    }
+}
+
 private struct PendingPowerAction {
     let action: String
     let title: String
@@ -590,6 +617,7 @@ struct RemoteView: View {
     @State private var preset: RemotePreset = .hd
     @State private var keyboardMode: RemoteKeyboardMode = .local
     @State private var landscapeKeyboardExpanded = false
+    @State private var manualLandscape = false
     @State private var userStopped = false
     @State private var sidebarOpen = false
     @State private var showDiag = false
@@ -603,6 +631,16 @@ struct RemoteView: View {
     @State private var panStart: CGPoint = .zero
     @State private var isPanning = false
     @State private var deferredDown = false  // 放大时按下先不发 down，区分平移/点击
+    // 操作模式（UU 式）持久化；鼠标模式虚拟光标比例坐标初始画面中心
+    @AppStorage("remote_pointer_mode") private var pointerModeRaw =
+        RemotePointerMode.touch.rawValue
+    @State private var mouseRatio = CGPoint(x: 0.5, y: 0.5)
+    @State private var mouseLastTouchPoint: CGPoint? = nil  // 上一帧手指位置，算相对位移
+    @State private var mouseDragStarted = false  // 长按后滑动已在光标处发 down
+    @State private var mouseDragStartRatio = CGPoint(x: 0.5, y: 0.5)
+    private var mouseMode: Bool {
+        pointerModeRaw == RemotePointerMode.mouse.rawValue
+    }
     @State private var pendingPower: PendingPowerAction? = nil
     @State private var systemStatus: SystemStatusResponse? = nil
     @State private var systemStatusFailed = false
@@ -656,6 +694,7 @@ struct RemoteView: View {
                     }
                 }
                 statusChip
+                orientationButton
                 zoomButton(isLandscape: isLandscape)
                 if isLandscape && !landscapeKeyboardExpanded {
                     landscapeKeyboardButton
@@ -715,6 +754,7 @@ struct RemoteView: View {
                 }
             }
             .onDisappear {
+                if manualLandscape { setManualLandscape(false) }
                 releasePressIfNeeded()
                 stream.stop()
                 longPressTask?.cancel()
@@ -758,6 +798,71 @@ struct RemoteView: View {
             parts.append("\(stream.frameCount) 帧")
         }
         return parts.joined(separator: " · ")
+    }
+
+    /// UU 式小方框：点一下手动横屏放大，再点回竖屏；不靠转动手机。
+    private var orientationButton: some View {
+        VStack {
+            HStack(spacing: 8) {
+                Spacer()
+                modeButton
+                Button {
+                    setManualLandscape(!manualLandscape)
+                } label: {
+                    Image(systemName: manualLandscape
+                          ? "arrow.down.right.and.arrow.up.left"
+                          : "arrow.up.left.and.arrow.down.right")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 34, height: 34)
+                        .background(Color.black.opacity(0.55),
+                                    in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8)
+                            .stroke(Color.white.opacity(0.35), lineWidth: 1))
+                }
+                .accessibilityLabel(manualLandscape ? "切回竖屏" : "横屏放大")
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 10).padding(.vertical, 8)
+    }
+
+    /// UU 式模式小按钮（横屏小方框旁）：触摸/鼠标模式切换
+    private var modeButton: some View {
+        Button {
+            setPointerMode(mouseMode ? .touch : .mouse)
+        } label: {
+            Image(systemName: mouseMode ? "cursorarrow" : "hand.tap")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+                .frame(width: 34, height: 34)
+                .background(Color.black.opacity(0.55),
+                            in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8)
+                    .stroke(Color.white.opacity(0.35), lineWidth: 1))
+        }
+        .accessibilityLabel(mouseMode ? "当前鼠标模式，点切换触摸模式"
+                                      : "当前触摸模式，点切换鼠标模式")
+    }
+
+    private func setPointerMode(_ mode: RemotePointerMode) {
+        guard pointerModeRaw != mode.rawValue else { return }
+        releasePressIfNeeded()   // 切换前松开可能按住的键，防电脑端卡键
+        pointerModeRaw = mode.rawValue
+        if mode == .mouse { lastRatio = mouseRatio }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        store.showToast(mode == .mouse
+                        ? "鼠标模式：滑动移光标，点按左键，长按右键"
+                        : "触摸模式：点哪跳哪")
+    }
+
+    private func setManualLandscape(_ enabled: Bool) {
+        manualLandscape = enabled
+        if !enabled { landscapeKeyboardExpanded = false }
+        zoom = 1
+        pan = .zero
+        OrientationLock.shared.setLandscape(enabled)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 
     /// 底部中间放大按钮：1x → 1.5x → 2x 循环
@@ -887,6 +992,26 @@ struct RemoteView: View {
                                 .font(.caption).foregroundStyle(.orange)
                             }
                         }
+                        sidebarSection("方向") {
+                            HStack(spacing: 8) {
+                                sidebarToggle("竖屏", on: !manualLandscape) {
+                                    setManualLandscape(false)
+                                }
+                                sidebarToggle("横屏放大", on: manualLandscape) {
+                                    setManualLandscape(true)
+                                }
+                            }
+                        }
+                        sidebarSection("操作模式") {
+                            HStack(spacing: 8) {
+                                sidebarToggle("触摸模式", on: !mouseMode) {
+                                    setPointerMode(.touch)
+                                }
+                                sidebarToggle("鼠标模式", on: mouseMode) {
+                                    setPointerMode(.mouse)
+                                }
+                            }
+                        }
                         sidebarSection("键盘") {
                             HStack(spacing: 8) {
                                 sidebarToggle("本机键盘", on: keyboardMode == .local) {
@@ -930,10 +1055,13 @@ struct RemoteView: View {
                             }
                         }
                         sidebarSection("诊断") { diagPanel }
-                        Text("点按左键 · 连点双击 · 长按/双指点按右键 · 滑动拖拽 · 双指滑动滚轮 · 双指捏合缩放，放大后拖动平移")
+                        Text(mouseMode
+                             ? "鼠标模式：单指滑动移光标 · 点按左键 · 连点双击 · 长按松手右键 · 长按后滑动拖拽 · 双指点按右键 · 双指滑动滚轮 · 双指捏合缩放"
+                             : "触摸模式：点按左键 · 连点双击 · 长按/双指点按右键 · 滑动拖拽 · 双指滑动滚轮 · 双指捏合缩放，放大后拖动平移")
                             .font(.caption2).foregroundStyle(.gray)
                         Button(role: .destructive) {
                             sidebarOpen = false
+                            setManualLandscape(false)
                             onExit()
                         } label: {
                             Label("退出远程", systemImage: "xmark.circle.fill")
@@ -1046,7 +1174,7 @@ struct RemoteView: View {
                     .padding(.horizontal, 24)
                 }
                 dragOverlay()
-                feedbackOverlay()
+                feedbackOverlay(size: geo.size)
                 RemoteTouchSurface { event in
                     handleTouch(event, size: geo.size)
                 }
@@ -1059,7 +1187,8 @@ struct RemoteView: View {
 
     @ViewBuilder
     private func dragOverlay() -> some View {
-        if pressMoved, let start = pressStartPoint, let current = pressCurrentPoint {
+        if !mouseMode, pressMoved, let start = pressStartPoint,
+           let current = pressCurrentPoint {
             Path { path in
                 path.move(to: start)
                 path.addLine(to: current)
@@ -1069,10 +1198,20 @@ struct RemoteView: View {
         }
     }
 
-    /// 光标点 + 点击涟漪（不挡触摸）
-    private func feedbackOverlay() -> some View {
+    /// 光标 + 点击涟漪（不挡触摸）：鼠标模式箭头常驻画面，
+    /// 触摸模式保持原来的光标点
+    private func feedbackOverlay(size: CGSize) -> some View {
         ZStack {
-            if let cursor = cursorPoint {
+            if mouseMode, stream.image != nil {
+                MouseArrowShape()
+                    .fill(Color.white)
+                    .overlay(MouseArrowShape()
+                        .stroke(Color.black, lineWidth: 1.2))
+                    .frame(width: 18, height: 24)
+                    .shadow(radius: 2)
+                    .position(point(forRatio: mouseRatio, in: size))
+                    .offset(x: 9, y: 12)   // 尖端对准光标比例坐标
+            } else if let cursor = cursorPoint {
                 Circle()
                     .stroke(Color.white, lineWidth: 1.5)
                     .background(Circle().fill(Color.accentColor.opacity(0.85)))
@@ -1129,22 +1268,46 @@ struct RemoteView: View {
                        y: min(maxY, max(-maxY, p.y)))
     }
 
-    /// 容器坐标 → 画面比例坐标（逆缩放/平移 + 扣掉 scaledToFit 黑边），夹到 0-1
-    private func ratio(for point: CGPoint, in size: CGSize) -> CGPoint {
+    /// scaledToFit 后画面在容器里的显示矩形（扣黑边，未含 zoom/pan）
+    private func displayedImageRect(in size: CGSize) -> CGRect {
         let imgSize = stream.image?.size ?? CGSize(width: 16, height: 9)
         guard imgSize.width > 0, imgSize.height > 0,
-              size.width > 0, size.height > 0 else { return CGPoint(x: 0.5, y: 0.5) }
+              size.width > 0, size.height > 0 else {
+            return CGRect(x: 0, y: 0, width: max(size.width, 1),
+                          height: max(size.height, 1))
+        }
+        let scale = min(size.width / imgSize.width,
+                        size.height / imgSize.height)
+        let dispW = imgSize.width * scale
+        let dispH = imgSize.height * scale
+        return CGRect(x: (size.width - dispW) / 2,
+                      y: (size.height - dispH) / 2,
+                      width: dispW, height: dispH)
+    }
+
+    /// 容器坐标 → 画面比例坐标（逆缩放/平移 + 扣掉 scaledToFit 黑边），夹到 0-1
+    private func ratio(for point: CGPoint, in size: CGSize) -> CGPoint {
+        guard size.width > 0, size.height > 0 else {
+            return CGPoint(x: 0.5, y: 0.5)
+        }
         // 先逆缩放/平移（画面以容器中心为锚 scaleEffect(zoom)+offset(pan)）
         let cx = size.width / 2, cy = size.height / 2
         let ux = cx + (point.x - cx - pan.x) / zoom
         let uy = cy + (point.y - cy - pan.y) / zoom
-        let scale = min(size.width / imgSize.width, size.height / imgSize.height)
-        let dispW = imgSize.width * scale
-        let dispH = imgSize.height * scale
-        let ox = (size.width - dispW) / 2
-        let oy = (size.height - dispH) / 2
-        return CGPoint(x: min(1, max(0, (ux - ox) / dispW)),
-                       y: min(1, max(0, (uy - oy) / dispH)))
+        let rect = displayedImageRect(in: size)
+        return CGPoint(x: min(1, max(0, (ux - rect.minX) / rect.width)),
+                       y: min(1, max(0, (uy - rect.minY) / rect.height)))
+    }
+
+    /// 画面比例坐标 → 容器坐标（ratio 的逆函数，含黑边+zoom/pan；
+    /// 鼠标模式箭头光标定位用，放大/平移后仍贴在画面内容上）
+    private func point(forRatio ratio: CGPoint, in size: CGSize) -> CGPoint {
+        let rect = displayedImageRect(in: size)
+        let ux = rect.minX + ratio.x * rect.width
+        let uy = rect.minY + ratio.y * rect.height
+        let cx = size.width / 2, cy = size.height / 2
+        return CGPoint(x: cx + (ux - cx) * zoom + pan.x,
+                       y: cy + (uy - cy) * zoom + pan.y)
     }
 
     // MARK: 触摸状态机
@@ -1174,7 +1337,9 @@ struct RemoteView: View {
                 // 还有手指按着：更新双指基准防跳变，等全部抬起再结算
                 twoFingerCentroid = event.point
                 pressCurrentPoint = event.point
-                cursorPoint = event.point
+                cursorPoint = mouseMode
+                    ? self.point(forRatio: mouseRatio, in: size)
+                    : event.point
                 return
             }
             finishTouch(point: event.point, size: size,
@@ -1190,15 +1355,27 @@ struct RemoteView: View {
         maxTouchCount = 1
         pressStartPoint = point
         pressCurrentPoint = point
-        cursorPoint = point
+        cursorPoint = mouseMode ? self.point(forRatio: mouseRatio, in: size)
+                                : point
         pressMoved = false
         longPressFired = false
         downFlag.failed = false
         pressID += 1
-        addRipple(at: point)
+        addRipple(at: cursorPoint ?? point)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         scheduleLongPress(id: pressID, point: point, size: size)
 
+        if mouseMode {
+            // 鼠标模式（UU 触控板）：按下不发 down、不跳光标，
+            // 滑动相对移光标、松手才结算；放大时 deferredDown
+            // 平移逻辑不适用，单指照样移光标（捏合缩放保留）
+            deferredDown = false
+            downSent = false
+            isPanning = false
+            mouseLastTouchPoint = point
+            lastRatio = mouseRatio
+            return
+        }
         panStart = pan
         isPanning = false
         // 放大时先不发 down：拖动是平移画面，松手没动才补点击
@@ -1222,6 +1399,7 @@ struct RemoteView: View {
 
     private func singleMoved(point: CGPoint, size: CGSize) {
         pressCurrentPoint = point
+        if mouseMode { mouseMoved(point: point, size: size); return }
         cursorPoint = point
         guard !longPressFired else { return }   // 右键已发，不再拖
         if !pressMoved, let start = pressStartPoint,
@@ -1255,6 +1433,71 @@ struct RemoteView: View {
         }
     }
 
+    /// 鼠标模式单指滑动：相对位移 ×1.6 灵敏度移虚拟光标，节流发 move；
+    /// 长按已触发后再滑动 = 按住拖拽（先在光标处 down，再 move，松手 up）
+    private func mouseMoved(point: CGPoint, size: CGSize) {
+        let last = mouseLastTouchPoint ?? point
+        mouseLastTouchPoint = point
+        let dx = point.x - last.x
+        let dy = point.y - last.y
+        if !pressMoved, let start = pressStartPoint,
+           hypot(point.x - start.x, point.y - start.y) > 8 {
+            pressMoved = true
+            // 动了是移光标，不再判长按；已长按则转拖拽，不取消
+            if !longPressFired { longPressTask?.cancel() }
+        }
+        if longPressFired, pressMoved, !mouseDragStarted {
+            mouseDragStarted = true
+            mouseDragStartRatio = mouseRatio
+            downSent = true
+            downFlag.failed = false
+            let s = store
+            let flag = downFlag
+            let x = Double(mouseRatio.x), y = Double(mouseRatio.y)
+            ops.enqueue(nil) {
+                do {
+                    try await s.screenDown(x: x, y: y, button: "left")
+                } catch {
+                    flag.failed = true   // 旧服务端无 down：松手降级 drag
+                }
+            }
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        }
+        guard dx != 0 || dy != 0 else { return }
+        // 手指点位移换算比例位移：除以放大后的画面显示尺寸，
+        // 放大时视觉速度不变、光标仍贴画面内容
+        let rect = displayedImageRect(in: size)
+        let dispW = max(rect.width * zoom, 1)
+        let dispH = max(rect.height * zoom, 1)
+        let sensitivity: CGFloat = 1.6
+        mouseRatio = CGPoint(
+            x: min(1, max(0, mouseRatio.x + dx * sensitivity / dispW)),
+            y: min(1, max(0, mouseRatio.y + dy * sensitivity / dispH)))
+        lastRatio = mouseRatio
+        cursorPoint = self.point(forRatio: mouseRatio, in: size)
+        // 节流约 60 次/秒，队列只保留最新位置；普通移光标与拖拽
+        // 都传 button=left（与现有 singleMoved 约定一致，未 down
+        // 时服务端只移鼠标不产生按下），不新造接口
+        let now = Date()
+        if let lastAt = lastMoveEnqueueAt,
+           now.timeIntervalSince(lastAt) < 0.016 {
+            return
+        }
+        lastMoveEnqueueAt = now
+        enqueueMouseMove()
+    }
+
+    private func enqueueMouseMove() {
+        let s = store
+        let flag = downFlag
+        let dragging = mouseDragStarted
+        let x = Double(mouseRatio.x), y = Double(mouseRatio.y)
+        ops.enqueueMove {
+            if dragging, flag.failed { return }  // down 失败等松手 drag 降级
+            try? await s.screenMove(x: x, y: y, button: "left")
+        }
+    }
+
     private func beginTwoFinger(point: CGPoint, size: CGSize, hadDown: Bool,
                                 pinch: CGFloat?) {
         ensureRunning()
@@ -1269,12 +1512,16 @@ struct RemoteView: View {
         twoFingerTravel = 0
         scrollAccum = 0
         pressCurrentPoint = point
-        cursorPoint = point
-        addRipple(at: point)
-        if hadDown, !longPressFired {
+        cursorPoint = mouseMode ? self.point(forRatio: mouseRatio, in: size)
+                                : point
+        addRipple(at: cursorPoint ?? point)
+        mouseLastTouchPoint = nil
+        if hadDown, mouseMode || !longPressFired {
             // 第二根手指落下：先松开左键，取消单指拖拽，转双指模式
+            // （鼠标模式拖拽是长按后滑动，longPressFired 也要松键）
             downSent = false
-            let r = ratio(for: point, in: size)
+            mouseDragStarted = false
+            let r = mouseMode ? mouseRatio : ratio(for: point, in: size)
             let s = store
             let flag = downFlag
             let x = Double(r.x), y = Double(r.y)
@@ -1287,7 +1534,8 @@ struct RemoteView: View {
 
     private func twoFingerMoved(point: CGPoint, size: CGSize, pinch: CGFloat?) {
         pressCurrentPoint = point
-        cursorPoint = point
+        cursorPoint = mouseMode ? self.point(forRatio: mouseRatio, in: size)
+                                : point
         guard let last = twoFingerCentroid else {
             twoFingerCentroid = point
             return
@@ -1312,7 +1560,8 @@ struct RemoteView: View {
         if pinchActive { return }
         twoFingerTravel += abs(dx) + abs(dy)
         scrollAccum += dy
-        let r = ratio(for: point, in: size)
+        // 鼠标模式滚轮发在虚拟光标处，触摸模式发在手指处
+        let r = mouseMode ? mouseRatio : ratio(for: point, in: size)
         lastRatio = r
         // 双指上滑 = 滚轮向下（dy 负），下滑 = 滚轮向上，与按钮约定一致
         while scrollAccum <= -30 {
@@ -1341,9 +1590,14 @@ struct RemoteView: View {
             downSent = false
             twoFingerStart = nil
             twoFingerCentroid = nil
+            mouseDragStarted = false
+            mouseLastTouchPoint = nil
         }
-        cursorPoint = point
-        let endRatio = ratio(for: point, in: size)
+        // 鼠标模式结算坐标是虚拟光标（双指点按右键也在光标处），
+        // 不是手指位置
+        let endRatio = mouseMode ? mouseRatio : ratio(for: point, in: size)
+        cursorPoint = mouseMode ? self.point(forRatio: mouseRatio, in: size)
+                                : point
         lastRatio = endRatio
         let s = store
         let flag = downFlag
@@ -1356,7 +1610,7 @@ struct RemoteView: View {
             if !cancelled, let start = twoFingerStart,
                Date().timeIntervalSince(start) < 0.35, twoFingerTravel < 12 {
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                addRipple(at: point)
+                addRipple(at: cursorPoint ?? point)
                 ops.enqueue("已右键") {
                     try await s.screenClick(x: ex, y: ey, button: "right",
                                             isDouble: false)
@@ -1365,6 +1619,11 @@ struct RemoteView: View {
             return
         }
 
+        if mouseMode {
+            finishMouseTouch(point: point, size: size, cancelled: cancelled,
+                             wasMoved: wasMoved, wasLongPress: wasLongPress)
+            return
+        }
         if wasLongPress { return }   // 右键已在长按到时发出，松手不再补
         if isPanning { isPanning = false; deferredDown = false; return }
 
@@ -1416,6 +1675,57 @@ struct RemoteView: View {
         }
     }
 
+    /// 鼠标模式松手结算（坐标全在虚拟光标处）：长按后滑动拖拽松键 /
+    /// 长按没滑右键 / 点按左键（连点双击）/ 移过光标补最后一帧 move
+    private func finishMouseTouch(point: CGPoint, size: CGSize,
+                                  cancelled: Bool, wasMoved: Bool,
+                                  wasLongPress: Bool) {
+        let s = store
+        let flag = downFlag
+        let ex = Double(mouseRatio.x), ey = Double(mouseRatio.y)
+        if mouseDragStarted {
+            let sx = Double(mouseDragStartRatio.x)
+            let sy = Double(mouseDragStartRatio.y)
+            ops.enqueue(cancelled ? nil : "已拖拽") {
+                if flag.failed {
+                    if !cancelled {
+                        try await s.screenDrag(x1: sx, y1: sy, x2: ex, y2: ey)
+                    }
+                } else {
+                    try? await s.screenMove(x: ex, y: ey, button: "left")
+                    try await s.screenUp(x: ex, y: ey, button: "left")
+                }
+            }
+            return
+        }
+        if cancelled { return }
+        if wasLongPress {
+            addRipple(at: self.point(forRatio: mouseRatio, in: size))
+            ops.enqueue("已右键") {
+                try await s.screenClick(x: ex, y: ey, button: "right",
+                                        isDouble: false)
+            }
+            return
+        }
+        if wasMoved {
+            enqueueMouseMove()   // 节流可能吞了最后一帧，补发停准光标
+            return
+        }
+        // 点按 = 光标处左键；连点两下（0.35 秒内、手指位置接近）= 双击
+        let now = Date()
+        let isDouble = (lastTapAt.map { now.timeIntervalSince($0) < 0.35 } ?? false)
+            && (lastTapPoint.map {
+                hypot($0.x - point.x, $0.y - point.y) < 40
+            } ?? false)
+        lastTapAt = now
+        lastTapPoint = point
+        addRipple(at: self.point(forRatio: mouseRatio, in: size))
+        ops.enqueue(isDouble ? "已双击" : "已点击") {
+            try await s.screenClick(x: ex, y: ey, button: "left",
+                                    isDouble: isDouble)
+        }
+    }
+
     /// 按住 0.55 秒没动就发右键（不用等松手）：先松左键再右键，震一下提示
     private func scheduleLongPress(id: Int, point: CGPoint, size: CGSize) {
         longPressTask?.cancel()
@@ -1423,6 +1733,14 @@ struct RemoteView: View {
             try? await Task.sleep(nanoseconds: 550_000_000)
             guard !Task.isCancelled, id == pressID,
                   touchActive, maxTouchCount == 1, !pressMoved else { return }
+            if mouseMode {
+                // 鼠标模式长按先不发右键：松手没滑才是光标处右键，
+                // 长按后滑动转按住拖拽（mouseMoved 里 down）
+                longPressFired = true
+                addRipple(at: self.point(forRatio: mouseRatio, in: size))
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                return
+            }
             longPressFired = true
             downSent = false
             let r = ratio(for: point, in: size)
@@ -1446,9 +1764,13 @@ struct RemoteView: View {
     /// 切 Tab/进后台/手动停止时若还按着鼠标，先松开防电脑端卡键
     private func releasePressIfNeeded() {
         longPressTask?.cancel()
-        guard touchActive, downSent, !longPressFired else {
+        // 鼠标模式拖拽中 downSent 为真且 lastRatio 已同步 mouseRatio，
+        // 切后台/切模式在此松键防卡键（longPressFired 不挡鼠标拖拽）
+        guard touchActive, downSent, mouseMode || !longPressFired else {
             touchActive = false
             maxTouchCount = 0
+            mouseDragStarted = false
+            mouseLastTouchPoint = nil
             return
         }
         let r = lastRatio
@@ -1465,6 +1787,8 @@ struct RemoteView: View {
         pressStartPoint = nil
         pressCurrentPoint = nil
         pressMoved = false
+        mouseDragStarted = false
+        mouseLastTouchPoint = nil
     }
 
     // MARK: 状态行

@@ -106,6 +106,8 @@ final class TailscaleBridge: ObservableObject {
     func switchAccount(_ id: String) {
         loadAccounts()
         guard accounts.contains(where: { $0.id == id }) else { return }
+        recoveryGeneration += 1   // 作废在途的前台恢复，别和切账号打架
+        recovering = false
         activeAccountID = id; saveAccounts()
         started = false; status = TailscaleStatus()
         Task.detached(priority: .userInitiated) { TsbridgeStop() }
@@ -122,6 +124,10 @@ final class TailscaleBridge: ObservableObject {
 
     private var started = false
     private var pollTask: Task<Void, Never>? = nil
+    // 后台恢复：进后台记时刻，回前台据此判断 tsnet 是否已被 iOS 冻结失效
+    private var backgroundedAt: Date? = nil
+    private var recovering = false
+    private var recoveryGeneration = 0
 
     var isRunning: Bool { status.isRunning }
 
@@ -168,6 +174,84 @@ final class TailscaleBridge: ObservableObject {
             let json = TsbridgeStatusJSON() ?? ""
             await MainActor.run { self.apply(json: json) }
         }
+    }
+
+    /// 进后台记时刻（ContentView 的 scenePhase 调用）
+    func noteBackground() {
+        if backgroundedAt == nil { backgroundedAt = Date() }
+    }
+
+    /// 回前台恢复外网（修「后台后外网再也连不上、杀掉重开才行」）：
+    /// iOS 挂起 App 时 Go 的 tsnet 一起被冻结，UDP/DERP/控制连接全部
+    /// 失效，但状态还报 Running、refresh 只查状态救不回来，必须整套
+    /// Stop→Start→StartProxy 重启（等同杀掉重开，登录态在状态目录里
+    /// 不丢）。先探一次本机代理：还通就不重启（短暂切后台/家里局域网
+    /// 场景零打扰）；探不通才重启。未登录（去 Safari 登录回来）不
+    /// 重启，免得打断登录流程，只刷新状态等 Running。
+    func recoverOnForeground() {
+        let away = backgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
+        backgroundedAt = nil
+        guard started else { startIfNeeded(); return }
+        startPolling()   // 轮询任务可能随挂起停摆，回前台重拉
+        guard away >= 10, !recovering,
+              status.isRunning || status.state == "error" else {
+            refresh()
+            return
+        }
+        recovering = true
+        recoveryGeneration += 1
+        let generation = recoveryGeneration
+        let wasRunning = status.isRunning
+        Task {
+            // 探代理：任意 HTTP 应答（含 401）都证明 tsnet 路径还活着
+            var healthy = false
+            if wasRunning { healthy = await Self.probeProxy() }
+            guard generation == recoveryGeneration else { return }
+            if healthy {
+                recovering = false
+                refresh()
+                return
+            }
+            await restart(generation: generation)
+            if generation == recoveryGeneration { recovering = false }
+        }
+    }
+
+    private static func probeProxy() async -> Bool {
+        guard let url = URL(string: "http://\(proxyAddress)/api/status")
+        else { return false }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 4
+        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 4
+        config.timeoutIntervalForResource = 4
+        do {
+            _ = try await URLSession(configuration: config).data(for: req)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// 整套重启 tsnet + 本机代理。先把状态打回 stopped，重启后变
+    /// Running 时 ContentView/RemoteView 的 onChange 会自动重连中枢。
+    private func restart(generation: Int) async {
+        status = TailscaleStatus()
+        proxyError = nil
+        loadAccounts()
+        let dir = Self.stateDir(accountID: activeAccountID)
+        let (json, proxy) = await Task.detached(priority: .userInitiated) {
+            TsbridgeStop()
+            Thread.sleep(forTimeInterval: 0.6)
+            let json = TsbridgeStart(dir, Self.hostname) ?? ""
+            let proxy = TsbridgeStartProxy(Self.peerPrefix, Self.proxyPort) ?? ""
+            return (json, proxy)
+        }.value
+        guard generation == recoveryGeneration else { return }
+        apply(json: json)
+        proxyError = (proxy == "ok" || proxy.isEmpty) ? nil : proxy
+        startPolling()
     }
 
     /// Safari 打开登录链接（登录和电脑端同一个 Tailscale 账号）
