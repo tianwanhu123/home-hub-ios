@@ -520,6 +520,22 @@ final class HubStore: ObservableObject {
         return req
     }
 
+    /// 单帧拉取（iOS 轮询）：画面没变服务端回 204，返回 nil。
+    func screenFrame(scale: Double, quality: Int, etag: String?) async throws -> (Data, String?)? {
+        var req = try request("/api/screen/frame?scale=\(scale)&quality=\(quality)")
+        req.timeoutInterval = 10
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        if let etag = etag { req.setValue(etag, forHTTPHeaderField: "If-None-Match") }
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let http = resp as? HTTPURLResponse
+        let code = http?.statusCode ?? 0
+        if code == 204 { return nil }
+        if code == 401 { connected = false; throw HubError.message("会话失效，请重新配对") }
+        if code == 501 { throw HubError.message("电脑没有图形桌面，无法看屏") }
+        if code >= 400 { throw HubError.message("画面连接失败（HTTP \(code)）") }
+        return (data, http?.value(forHTTPHeaderField: "ETag"))
+    }
+
     func screenClick(x: Double, y: Double, button: String, isDouble: Bool) async throws {
         var req = try request("/api/screen/click", method: "POST",
                               body: jsonBody(["x": x, "y": y, "button": button,

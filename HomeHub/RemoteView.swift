@@ -25,163 +25,73 @@ enum RemotePreset: String, CaseIterable {
     }
 }
 
-// MARK: - MJPEG 流解析器
+// MARK: - 单帧轮询（替代 MJPEG：URLSession 对 multipart 不逐帧交付，会黑屏）
 //
-// URLSession data delegate 在主队列回调，缓冲只在主线程碰。
-// 按 boundary + Content-Length 切帧；没有 Content-Length 时退化为
-// 找下一个 boundary 切帧。坏数据（缓冲涨到上限还没切出帧）直接丢弃重同步。
+// 逐帧拉 /api/screen/frame，带 ETag：画面没变服务端回 204 省流量。
+// 自适应帧率：按单帧耗时调整间隔，慢就降帧不堆积（参考 scrcpy/RustDesk 思路）。
 
-final class RemoteStream: NSObject, ObservableObject, URLSessionDataDelegate {
+@MainActor
+final class RemoteStream: ObservableObject {
     @Published var image: UIImage? = nil
     @Published var isRunning = false
     @Published var statusText = "未开始"
     @Published var errorText: String? = nil
     @Published var frameCount = 0
 
-    private var session: URLSession? = nil
-    private var task: URLSessionDataTask? = nil
-    private var buffer = Data()
-    private static let boundary = Data("--hubframe".utf8)
-    private static let headerEnd = Data("\r\n\r\n".utf8)
-    private static let nextPart = Data("\r\n--hubframe".utf8)
+    private var task: Task<Void, Never>? = nil
 
-    func start(_ request: URLRequest) {
+    func start(store: HubStore, preset: RemotePreset) {
         stop()
-        buffer.removeAll()
         frameCount = 0
         errorText = nil
         statusText = "连接中…"
         isRunning = true
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 20      // 无数据超时，帧流不断就不会触发
-        config.timeoutIntervalForResource = 900     // 服务端 600 秒主动断开，这里放宽
-        config.waitsForConnectivity = false
-        let s = URLSession(configuration: config, delegate: self, delegateQueue: .main)
-        session = s
-        let t = s.dataTask(with: request)
-        task = t
-        t.resume()
+        task = Task { [weak self] in
+            var etag: String? = nil
+            var fails = 0
+            while !Task.isCancelled {
+                let t0 = Date()
+                do {
+                    if let (data, newEtag) = try await store.screenFrame(
+                        scale: preset.scale, quality: preset.quality, etag: etag) {
+                        etag = newEtag
+                        if let img = UIImage(data: data) {
+                            self?.image = img
+                            self?.frameCount += 1
+                            self?.statusText = "已连接"
+                        }
+                    } else if self?.statusText == "连接中…" {
+                        self?.statusText = "已连接"
+                    }
+                    fails = 0
+                } catch {
+                    if Task.isCancelled { return }
+                    fails += 1
+                    if fails >= 5 {
+                        self?.isRunning = false
+                        self?.statusText = "已断开"
+                        self?.errorText = error.localizedDescription
+                        return
+                    }
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    continue
+                }
+                // 自适应：目标帧间隔内扣掉本帧耗时，慢了不追帧
+                let target = 1.0 / Double(preset.fps)
+                let used = Date().timeIntervalSince(t0)
+                if used < target {
+                    try? await Task.sleep(
+                        nanoseconds: UInt64((target - used) * 1_000_000_000))
+                }
+            }
+        }
     }
 
     func stop() {
-        guard isRunning || session != nil else { return }
-        isRunning = false
-        statusText = "已停止"
         task?.cancel()
         task = nil
-        session?.invalidateAndCancel()
-        session = nil
-        buffer.removeAll()
-    }
-
-    // MARK: URLSessionDataDelegate（主队列回调）
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
-                    didReceive response: URLResponse,
-                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        guard dataTask === task else { completionHandler(.cancel); return }
-        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if code != 200 {
-            isRunning = false
-            statusText = "已断开"
-            errorText = code == 401 ? "会话失效，请重新配对"
-                : code == 501 ? "电脑没有图形桌面，无法看屏"
-                : "画面连接失败（HTTP \(code)）"
-            completionHandler(.cancel)
-            return
-        }
-        completionHandler(.allow)
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
-                    didReceive data: Data) {
-        guard dataTask === task, isRunning else { return }
-        buffer.append(data)
-        if buffer.count > 16 * 1024 * 1024 {
-            buffer.removeAll()   // 切不出帧说明数据坏了，丢弃等下一帧 boundary 重同步
-            return
-        }
-        processBuffer()
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask,
-                    didCompleteWithError error: Error?) {
-        if session === self.session {
-            self.session = nil
-            session.finishTasksAndInvalidate()
-        }
-        guard task === self.task else { return }
-        self.task = nil
-        guard isRunning else { return }   // 手动停止 / HTTP 错误已处理过
+        if isRunning { statusText = "已停止" }
         isRunning = false
-        if let error = error {
-            if (error as NSError).code == NSURLErrorCancelled { return }
-            statusText = "已断开"
-            errorText = "画面连接失败：\(error.localizedDescription)"
-        } else {
-            // 服务端单次连接最长 600 秒，正常结束也走这里
-            statusText = "连接已结束，点开始重新连接"
-        }
-    }
-
-    // MARK: 切帧
-
-    private func processBuffer() {
-        while true {
-            guard let boundaryRange = buffer.range(of: Self.boundary) else {
-                // 还没看到 boundary，只留尾巴防 boundary 被拆在两个包里
-                if buffer.count > 64 { buffer = Data(buffer.suffix(16)) }
-                return
-            }
-            if boundaryRange.lowerBound > 0 {
-                buffer.removeSubrange(0..<boundaryRange.lowerBound)
-                continue
-            }
-            guard let headerEndRange = buffer.range(of: Self.headerEnd) else {
-                if buffer.count > 4096 { buffer.removeAll() }   // 头部异常，丢弃重同步
-                return
-            }
-            let header = String(decoding: buffer[0..<headerEndRange.lowerBound],
-                                as: UTF8.self)
-            let frameStart = headerEndRange.upperBound
-            if let length = contentLength(in: header) {
-                guard buffer.count >= frameStart + length else { return }   // 帧还没收全
-                let frame = buffer.subdata(in: frameStart..<(frameStart + length))
-                var consumed = frameStart + length
-                if buffer.count >= consumed + 2,
-                   buffer[consumed] == 13, buffer[consumed + 1] == 10 {
-                    consumed += 2   // 帧尾 CRLF
-                }
-                buffer.removeSubrange(0..<consumed)
-                emit(frame)
-            } else {
-                guard let nextRange = buffer.range(of: Self.nextPart,
-                                                   in: frameStart..<buffer.count)
-                else { return }
-                let frame = buffer.subdata(in: frameStart..<nextRange.lowerBound)
-                buffer.removeSubrange(0..<nextRange.lowerBound)
-                emit(frame)
-            }
-        }
-    }
-
-    private func contentLength(in header: String) -> Int? {
-        for line in header.components(separatedBy: "\r\n") {
-            let lower = line.lowercased()
-            if lower.hasPrefix("content-length:") {
-                let value = String(lower.dropFirst("content-length:".count))
-                    .trimmingCharacters(in: .whitespaces)
-                return Int(value)
-            }
-        }
-        return nil
-    }
-
-    private func emit(_ frame: Data) {
-        guard let img = UIImage(data: frame) else { return }
-        image = img
-        frameCount += 1
-        if statusText == "连接中…" { statusText = "已连接" }
     }
 }
 
@@ -258,14 +168,7 @@ struct RemoteView: View {
     }
 
     private func startStream() {
-        do {
-            let req = try store.screenStreamRequest(fps: preset.fps,
-                                                    scale: preset.scale,
-                                                    quality: preset.quality)
-            stream.start(req)
-        } catch {
-            store.showToast(error.localizedDescription)
-        }
+        stream.start(store: store, preset: preset)
     }
 
     // MARK: 画面区
