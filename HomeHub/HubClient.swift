@@ -411,6 +411,41 @@ final class HubStore: ObservableObject {
         }
     }
 
+    // MARK: 远程桌面（MJPEG 看屏 + 画面比例坐标 0-1 操作鼠标）
+
+    /// MJPEG 流请求（multipart boundary=hubframe，每帧带 Content-Length）。
+    /// 鉴权头 + session 查询参数双保险；timeoutInterval 是无数据超时，
+    /// 帧流持续到达不会误杀，服务端单次连接最长 600 秒。
+    func screenStreamRequest(fps: Int, scale: Double, quality: Int) throws -> URLRequest {
+        let s = session.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? session
+        var req = try request("/api/screen/stream?fps=\(fps)&scale=\(scale)&quality=\(quality)&session=\(s)")
+        req.timeoutInterval = 20
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        return req
+    }
+
+    func screenClick(x: Double, y: Double, button: String, isDouble: Bool) async throws {
+        var req = try request("/api/screen/click", method: "POST",
+                              body: jsonBody(["x": x, "y": y, "button": button,
+                                              "double": isDouble]))
+        req.timeoutInterval = 5
+        _ = try await send(req, as: PairResponse.self)
+    }
+
+    func screenDrag(x1: Double, y1: Double, x2: Double, y2: Double) async throws {
+        var req = try request("/api/screen/drag", method: "POST",
+                              body: jsonBody(["x1": x1, "y1": y1, "x2": x2, "y2": y2]))
+        req.timeoutInterval = 5
+        _ = try await send(req, as: PairResponse.self)
+    }
+
+    func screenScroll(x: Double, y: Double, dy: Int) async throws {
+        var req = try request("/api/screen/scroll", method: "POST",
+                              body: jsonBody(["x": x, "y": y, "dy": dy]))
+        req.timeoutInterval = 5
+        _ = try await send(req, as: PairResponse.self)
+    }
+
     // MARK: 电视 / 设备
     func mediaList() async throws -> [MediaItem] {
         let r: MediaResponse = try await send(try request("/api/media"), as: MediaResponse.self)

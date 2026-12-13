@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum HubTab {
-    case type, files, touch, tv, settings
+    case type, files, touch, remote, tv, settings
 }
 
 struct ContentView: View {
@@ -23,6 +23,9 @@ struct ContentView: View {
                     TouchView()
                         .tabItem { Label("触控", systemImage: "hand.tap.fill") }
                         .tag(HubTab.touch)
+                    RemoteView()
+                        .tabItem { Label("远程", systemImage: "display") }
+                        .tag(HubTab.remote)
                     TVView()
                         .tabItem { Label("电视", systemImage: "tv.fill") }
                         .tag(HubTab.tv)
