@@ -16,6 +16,7 @@
 		AA0000000000000000000007 /* TVView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000007 /* TVView.swift */; };
 		AA0000000000000000000008 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000008 /* SettingsView.swift */; };
 		AA0000000000000000000009 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000009 /* Assets.xcassets */; };
+		AA0000000000000000000010 /* RemoteView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000012 /* RemoteView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -30,6 +31,7 @@
 		BB0000000000000000000009 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		BB0000000000000000000010 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		BB0000000000000000000011 /* HomeHub.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = HomeHub.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		BB0000000000000000000012 /* RemoteView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -60,6 +62,7 @@
 				BB0000000000000000000004 /* FilesView.swift */,
 				BB0000000000000000000005 /* TypeView.swift */,
 				BB0000000000000000000006 /* TouchView.swift */,
+				BB0000000000000000000012 /* RemoteView.swift */,
 				BB0000000000000000000007 /* TVView.swift */,
 				BB0000000000000000000008 /* SettingsView.swift */,
 				BB0000000000000000000009 /* Assets.xcassets */,
@@ -151,6 +154,7 @@
 				AA0000000000000000000004 /* FilesView.swift in Sources */,
 				AA0000000000000000000005 /* TypeView.swift in Sources */,
 				AA0000000000000000000006 /* TouchView.swift in Sources */,
+				AA0000000000000000000010 /* RemoteView.swift in Sources */,
 				AA0000000000000000000007 /* TVView.swift in Sources */,
 				AA0000000000000000000008 /* SettingsView.swift in Sources */,
 			);
