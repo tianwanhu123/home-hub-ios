@@ -1,4 +1,35 @@
 import SwiftUI
+import UIKit
+
+// MARK: - 收起键盘（微信输入法没有收起按钮，App 自己给）
+//
+// 键盘上方工具栏常驻「收起键盘」：点按对当前第一响应者发
+// resignFirstResponder，打字页的 UITextView 和各页 TextField/搜索框通用。
+// 用法：在带输入框的页面根视图上加 .dismissKeyboardToolbar()。
+
+struct DismissKeyboardButton: View {
+    var body: some View {
+        Button {
+            UIApplication.shared.sendAction(
+                #selector(UIResponder.resignFirstResponder),
+                to: nil, from: nil, for: nil)
+        } label: {
+            Label("收起键盘", systemImage: "keyboard.chevron.compact.down")
+        }
+        .accessibilityLabel("收起键盘")
+    }
+}
+
+extension View {
+    func dismissKeyboardToolbar() -> some View {
+        toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                DismissKeyboardButton()
+            }
+        }
+    }
+}
 
 enum HubTab {
     case type, files, touch, remote, tv, settings
@@ -126,6 +157,7 @@ struct PairView: View {
                 }
                 .padding(24)
             }
+            .dismissKeyboardToolbar()
         }
     }
 }

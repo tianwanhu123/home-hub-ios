@@ -219,6 +219,7 @@ struct RemoteView: View {
             }
             .padding(16)
             .navigationTitle("远程桌面")
+            .dismissKeyboardToolbar()
             .onChange(of: preset) { _ in
                 if stream.isRunning { startStream() }   // 换档位重启流生效
             }

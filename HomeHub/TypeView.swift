@@ -315,6 +315,12 @@ final class TypeEngine: ObservableObject {
         }
     }
 
+    /// 收起键盘（微信输入法没有收起按钮）：先落定组字同步，再 resign
+    func dismissKeyboard() {
+        commitComposing()
+        textView?.resignFirstResponder()
+    }
+
     private func toast(_ message: String) {
         guard let store else { return }
         Task { @MainActor in store.showToast(message) }
@@ -432,6 +438,7 @@ struct TypeView: View {
                 .padding(20)
             }
             .navigationTitle("打字上电脑")
+            .dismissKeyboardToolbar()
             .onAppear {
                 engine.store = store
                 engine.focus()
@@ -499,6 +506,15 @@ struct TypeView: View {
                 Spacer()
                 Text("\(engine.text.count) 字")
                     .font(.caption).foregroundStyle(.secondary)
+                // 输入框下方常驻收起钮（键盘工具栏里还有一个，双保险）
+                Button {
+                    engine.dismissKeyboard()
+                } label: {
+                    Label("收起键盘",
+                          systemImage: "keyboard.chevron.compact.down")
+                        .font(.caption)
+                }
+                .accessibilityLabel("收起键盘")
             }
             .padding(.horizontal, 4)
         }
@@ -963,6 +979,10 @@ struct ClipboardHistoryView: View {
             }
         }
         .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                DismissKeyboardButton()
+            }
             ToolbarItem(placement: .navigationBarTrailing) {
                 Menu {
                     Button(role: .destructive) {
