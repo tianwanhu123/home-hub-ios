@@ -17,6 +17,7 @@
 		AA0000000000000000000008 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000008 /* SettingsView.swift */; };
 		AA0000000000000000000009 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000009 /* Assets.xcassets */; };
 		AA0000000000000000000010 /* RemoteView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000012 /* RemoteView.swift */; };
+		AA0000000000000000000011 /* HubDiscovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000013 /* HubDiscovery.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -32,6 +33,7 @@
 		BB0000000000000000000010 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		BB0000000000000000000011 /* HomeHub.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = HomeHub.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		BB0000000000000000000012 /* RemoteView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteView.swift; sourceTree = "<group>"; };
+		BB0000000000000000000013 /* HubDiscovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubDiscovery.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -58,6 +60,7 @@
 			children = (
 				BB0000000000000000000001 /* HomeHubApp.swift */,
 				BB0000000000000000000002 /* HubClient.swift */,
+				BB0000000000000000000013 /* HubDiscovery.swift */,
 				BB0000000000000000000003 /* ContentView.swift */,
 				BB0000000000000000000004 /* FilesView.swift */,
 				BB0000000000000000000005 /* TypeView.swift */,
@@ -150,6 +153,7 @@
 			files = (
 				AA0000000000000000000001 /* HomeHubApp.swift in Sources */,
 				AA0000000000000000000002 /* HubClient.swift in Sources */,
+				AA0000000000000000000011 /* HubDiscovery.swift in Sources */,
 				AA0000000000000000000003 /* ContentView.swift in Sources */,
 				AA0000000000000000000004 /* FilesView.swift in Sources */,
 				AA0000000000000000000005 /* TypeView.swift in Sources */,
