@@ -298,6 +298,21 @@ final class HubStore: ObservableObject {
     @AppStorage("hub_device_name") var deviceName: String = "iPhone"
     @Published var connected = false
     @Published var statusText = "未连接"
+    /// checkStatus 代次：并发检测时旧一轮晚返回不得覆盖新结果
+    /// （核心设备误报未连接的根源之一）
+    private var statusCheckGeneration = 0
+    /// 最近一次接口成功时间；成功即证明连通
+    private var lastSuccessAt: Date? = nil
+
+    /// 任意接口成功都回写已连接，避免 checkStatus 一次探活失败后
+    /// 明明数据都拉到了、核心设备还显示未连接
+    func markConnected() {
+        lastSuccessAt = Date()
+        if isPaired && !connected {
+            connected = true
+            statusText = "已连接（\(activeEndpoint.label)）"
+        }
+    }
     @Published var toast: String? = nil
     // 局域网自动发现（电脑 IP 变了自动找回，见 HubDiscovery.swift）
     @Published var discovering = false
@@ -485,6 +500,7 @@ final class HubStore: ObservableObject {
             let msg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
             throw HubError.message(msg ?? "请求失败（HTTP \(code)）")
         }
+        markConnected()
         return try JSONDecoder().decode(T.self, from: data)
     }
 
@@ -570,6 +586,8 @@ final class HubStore: ObservableObject {
     /// 切线路时指定的入口，优先探它。在外面（上次走外网）时局域网
     /// 只快速探 2.5 秒，免得每次回前台都干等超时。
     func checkStatus(preferring: HubEndpoint? = nil) async {
+        statusCheckGeneration += 1
+        let generation = statusCheckGeneration
         guard isPaired else {
             connected = false
             statusText = "未配对"
@@ -594,6 +612,12 @@ final class HubStore: ObservableObject {
             if probe.unauthorized { sawUnauthorized = true }
         }
         if await discoverAndReconnect(manual: false) { return }
+        // 期间有更新一轮检测或接口已成功，不许旧结果覆盖成未连接
+        guard generation == statusCheckGeneration else { return }
+        if let last = lastSuccessAt, Date().timeIntervalSince(last) < 30 {
+            connected = true
+            return
+        }
         connected = false
         if sawUnauthorized {
             statusText = authFailureMessage

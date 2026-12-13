@@ -257,6 +257,7 @@ struct HomeDevicesView: View {
                 ($0.online ? 0 : 1, $0.ip) < ($1.online ? 0 : 1, $1.ip)
             }
             pairedDevices = lan.paired ?? []
+            store.markConnected()
         }
         loading = false
     }
