@@ -32,7 +32,7 @@ extension View {
 }
 
 enum HubTab {
-    case type, files, touch, remote, tv, settings
+    case remote, type, clipboard, files, devices, settings
 }
 
 struct ContentView: View {
@@ -45,21 +45,22 @@ struct ContentView: View {
         Group {
             if store.isPaired {
                 TabView(selection: $selectedTab) {
-                    TypeView()
-                        .tabItem { Label("打字", systemImage: "keyboard.fill") }
-                        .tag(HubTab.type)
-                    FilesView()
-                        .tabItem { Label("共享", systemImage: "folder.fill") }
-                        .tag(HubTab.files)
-                    TouchView()
-                        .tabItem { Label("触控", systemImage: "hand.tap.fill") }
-                        .tag(HubTab.touch)
+                    // 远程桌面放最前面，最显眼
                     RemoteView()
                         .tabItem { Label("远程", systemImage: "display") }
                         .tag(HubTab.remote)
-                    TVView()
-                        .tabItem { Label("电视", systemImage: "tv.fill") }
-                        .tag(HubTab.tv)
+                    TypeView()
+                        .tabItem { Label("打字", systemImage: "keyboard.fill") }
+                        .tag(HubTab.type)
+                    ClipboardView()
+                        .tabItem { Label("剪贴板", systemImage: "doc.on.clipboard") }
+                        .tag(HubTab.clipboard)
+                    FilesView()
+                        .tabItem { Label("共享", systemImage: "folder.fill") }
+                        .tag(HubTab.files)
+                    HomeDevicesView()
+                        .tabItem { Label("家庭设备", systemImage: "house.fill") }
+                        .tag(HubTab.devices)
                     SettingsView()
                         .tabItem { Label("设置", systemImage: "gearshape.fill") }
                         .tag(HubTab.settings)

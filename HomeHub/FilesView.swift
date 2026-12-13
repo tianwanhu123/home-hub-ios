@@ -1,6 +1,14 @@
 import SwiftUI
 import PhotosUI
+import QuickLook
 import UniformTypeIdentifiers
+
+// MARK: - 共享页（家庭共用文件夹 = 中枢共享空间）
+//
+// 浏览：文件夹层层进、返回、下拉刷新、搜索当前目录；
+// 打开：点文件下载到本机后 QuickLook 预览（图片/视频/PDF/文档）；
+// 下载/分享：长按文件「下载并分享」走系统分享（存文件/发微信等）；
+// 上传：照片/视频或任意文件到当前目录，带进度提示，成功才报完成。
 
 struct FilesView: View {
     @EnvironmentObject var store: HubStore
@@ -13,7 +21,19 @@ struct FilesView: View {
     @State private var showMkdir = false
     @State private var newFolder = ""
     @State private var shareURL: URL? = nil
+    @State private var previewURL: URL? = nil
+    @State private var busyText: String? = nil   // 下载/上传进度提示
+    @State private var searchText = ""
     @State private var error: String? = nil
+
+    private var visibleItems: [FileItem] {
+        let sorted = items.sorted {
+            ($0.is_dir ? 0 : 1, $0.name.lowercased())
+                < ($1.is_dir ? 0 : 1, $1.name.lowercased())
+        }
+        guard !searchText.isEmpty else { return sorted }
+        return sorted.filter { $0.name.lowercased().contains(searchText.lowercased()) }
+    }
 
     var currentPath: String { pathStack.last ?? "" }
 
@@ -29,12 +49,20 @@ struct FilesView: View {
                             .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                     }
                 }
+                if let busyText {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text(busyText).font(.subheadline).foregroundStyle(.secondary)
+                    }
+                }
                 if loading {
                     HStack { Spacer(); ProgressView(); Spacer() }
-                } else if items.isEmpty {
-                    Text("这里是空的，点右上角上传文件").foregroundStyle(.secondary)
+                } else if visibleItems.isEmpty {
+                    Text(searchText.isEmpty ? "这里是空的，点右上角 + 上传文件"
+                                            : "没找到匹配的文件")
+                        .foregroundStyle(.secondary)
                 }
-                ForEach(items) { item in
+                ForEach(visibleItems) { item in
                     Button { tap(item) } label: {
                         HStack(spacing: 12) {
                             Image(systemName: icon(for: item))
@@ -51,8 +79,21 @@ struct FilesView: View {
                             if item.is_dir {
                                 Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
                             } else {
-                                Image(systemName: "arrow.down.circle").foregroundStyle(.secondary)
+                                Image(systemName: "eye").foregroundStyle(.secondary)
                             }
+                        }
+                    }
+                    .contextMenu {
+                        if !item.is_dir {
+                            Button { open(item, share: false) } label: {
+                                Label("打开预览", systemImage: "eye")
+                            }
+                            Button { open(item, share: true) } label: {
+                                Label("下载并分享", systemImage: "square.and.arrow.up")
+                            }
+                        }
+                        Button(role: .destructive) { delete(item) } label: {
+                            Label("删除", systemImage: "trash")
                         }
                     }
                     .swipeActions(edge: .trailing) {
@@ -62,7 +103,10 @@ struct FilesView: View {
                     }
                 }
             }
-            .navigationTitle("共享空间")
+            .navigationTitle(currentPath.isEmpty ? "共享空间"
+                                                 : (currentPath as NSString).lastPathComponent)
+            .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $searchText, prompt: "搜索当前文件夹")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     if pathStack.count > 1 {
@@ -110,6 +154,7 @@ struct FilesView: View {
             .sheet(item: $shareURL) { url in
                 ShareSheet(items: [url])
             }
+            .quickLookPreview($previewURL)
             .alert("出错了", isPresented: Binding(get: { error != nil },
                                                   set: { if !$0 { error = nil } })) {
                 Button("好", role: .cancel) { error = nil }
@@ -147,14 +192,24 @@ struct FilesView: View {
 
     func tap(_ item: FileItem) {
         if item.is_dir {
+            searchText = ""
             pathStack.append(join(currentPath, item.name))
             Task { await load() }
         } else {
-            Task {
-                do {
-                    shareURL = try await store.download(path: join(currentPath, item.name))
-                } catch { self.error = error.localizedDescription }
-            }
+            open(item, share: false)
+        }
+    }
+
+    /// 下载到本机后打开：share=false 直接预览，true 走系统分享（保存/转发）
+    func open(_ item: FileItem, share: Bool) {
+        guard busyText == nil else { return }
+        busyText = "正在下载 \(item.name)…"
+        Task {
+            do {
+                let url = try await store.download(path: join(currentPath, item.name))
+                if share { shareURL = url } else { previewURL = url }
+            } catch { self.error = error.localizedDescription }
+            busyText = nil
         }
     }
 
@@ -168,29 +223,39 @@ struct FilesView: View {
     }
 
     func uploadFiles(_ urls: [URL]) async {
-        for url in urls {
+        var ok = 0
+        for (index, url) in urls.enumerated() {
+            busyText = "正在上传 \(index + 1)/\(urls.count)：\(url.lastPathComponent)"
             let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             do {
                 let data = try Data(contentsOf: url)
-                try await store.upload(data: data, name: url.lastPathComponent, folder: currentPath)
+                try await store.upload(data: data, name: url.lastPathComponent,
+                                       folder: currentPath)
+                ok += 1
             } catch { self.error = error.localizedDescription }
+            if scoped { url.stopAccessingSecurityScopedResource() }
         }
-        store.showToast("上传完成")
+        busyText = nil
+        if ok > 0 { store.showToast("已上传 \(ok) 个文件到共享空间") }
         await load()
     }
 
     func uploadPhotos(_ picked: [PhotosPickerItem]) async {
+        var ok = 0
         for (i, item) in picked.enumerated() {
+            busyText = "正在上传照片/视频 \(i + 1)/\(picked.count)…"
             do {
                 if let data = try await item.loadTransferable(type: Data.self) {
                     let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
                     let name = "IMG_\(Int(Date().timeIntervalSince1970))_\(i).\(ext)"
-                    try await store.upload(data: data, name: name, folder: currentPath.isEmpty ? "照片" : currentPath)
+                    // 传到当前目录，所见即所得（根目录不再偷偷进「照片」）
+                    try await store.upload(data: data, name: name, folder: currentPath)
+                    ok += 1
                 }
             } catch { self.error = error.localizedDescription }
         }
-        store.showToast("上传完成")
+        busyText = nil
+        if ok > 0 { store.showToast("已上传 \(ok) 个到共享空间") }
         await load()
     }
 }

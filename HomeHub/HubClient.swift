@@ -145,10 +145,42 @@ struct ControlDevice: Identifiable, Decodable {
     var name: String
     var type: String
     var control: String
+    var address: String?
     var power: Bool?
     var volume: Int?
     var playing: String?
     var media: String?
+    var updated: String?
+
+    var isTV: Bool { type == "tv" || control == "dlna" || control == "simulated" }
+}
+
+/// 局域网设备（GET /api/lan/devices，中枢 ping+ARP+SSDP 扫描）
+struct LanDevice: Identifiable, Decodable {
+    var ip: String
+    var mac: String
+    var hostname: String
+    var vendor: String
+    var kind: String
+    var online: Bool
+    var first_seen: Int64
+    var last_seen: Int64
+    var is_new: Bool
+    var id: String { mac.isEmpty ? ip : mac }
+    var displayName: String { hostname.isEmpty ? ip : hostname }
+}
+
+struct PairedDevice: Identifiable, Decodable {
+    var name: String
+    var ip: String
+    var id: String { name + "@" + ip }
+}
+
+struct LanDevicesResponse: Decodable {
+    var ok: Bool
+    var count: Int?
+    var devices: [LanDevice]
+    var paired: [PairedDevice]?
 }
 
 struct DevicesResponse: Decodable {
@@ -164,6 +196,31 @@ struct StatusResponse: Decodable {
     var disk_total_gb: Double?
 }
 
+/// 电脑状态（GET /api/system；拿不到的项服务端回 null）
+struct SystemStatusResponse: Decodable {
+    var ok: Bool?
+    var cpu_percent: Double?
+    var mem_used_gb: Double?
+    var mem_total_gb: Double?
+    var disk_free_gb: Double?
+    var disk_total_gb: Double?
+    var temp_c: Double?
+}
+
+/// 电源动作（POST /api/power，action = lock/sleep/shutdown/restart）
+struct PowerResponse: Decodable {
+    var ok: Bool?
+    var executed: Bool?
+    var note: String?
+}
+
+/// 电脑截屏保存（POST /api/screenshot {save:true}，存共享空间「照片」）
+struct ScreenshotResponse: Decodable {
+    var ok: Bool?
+    var path: String?
+    var size: Int?
+}
+
 enum HubError: LocalizedError {
     case message(String)
     var errorDescription: String? {
@@ -171,11 +228,50 @@ enum HubError: LocalizedError {
     }
 }
 
+/// 单帧请求成功（200 有图 / 204 画面没变）的诊断信息，界面直接显示
+struct ScreenFrameResult {
+    var data: Data?            // 204 时为 nil
+    var etag: String?
+    var statusCode: Int        // 200 / 204
+    var requestURL: String     // 实际命中的地址（自动切线路后以响应 URL 为准）
+    var byteCount: Int
+    var contentType: String?
+}
+
+/// 单帧请求失败：状态码、实际地址、给人看的原因分开带出，
+/// 远程页据此显示「401 会话失效 / 501 无桌面 / 超时 / 连不上」，
+/// 不再黑屏干等。isFatal = 重试也没用（401/501/403/404/没填地址），立即停。
+struct ScreenFrameFailure: LocalizedError {
+    var statusCode: Int?       // nil = 没拿到 HTTP 响应（连不上/超时等）
+    var requestURL: String?
+    var shortReason: String    // 状态行短语，如「会话失效」「连接超时」
+    var message: String        // 完整说明 + 怎么办
+    var isFatal: Bool
+    var errorDescription: String? { message }
+}
+
 // MARK: - 中枢客户端
+
+/// 中枢的两个入口：家里走局域网，出门走外网（Tailscale IP/域名）。
+/// 两个地址都保存，连接失败自动切到另一个（见 checkStatus / dataWithFailover）。
+enum HubEndpoint: String {
+    case lan, remote
+    var label: String { self == .lan ? "局域网" : "外网" }
+    var other: HubEndpoint { self == .lan ? .remote : .lan }
+}
 
 @MainActor
 final class HubStore: ObservableObject {
+    /// 局域网地址（自动发现找到的中枢也写这里，保持旧 key 兼容已保存的地址）
     @AppStorage("hub_address") var address: String = ""
+    /// 外网地址：Tailscale IP（如 100.x.x.x:8765）或域名（如 xxx.ts.net:8765）
+    @AppStorage("hub_remote_address") var remoteAddress: String = ""
+    /// 上次连通的入口，日常请求直接走它；checkStatus 检测时局域网优先
+    @AppStorage("hub_active_endpoint") var activeEndpointRaw: String = HubEndpoint.lan.rawValue
+    var activeEndpoint: HubEndpoint {
+        get { HubEndpoint(rawValue: activeEndpointRaw) ?? .lan }
+        set { activeEndpointRaw = newValue.rawValue }
+    }
     @AppStorage("hub_session") var session: String = ""
     @AppStorage("hub_device_name") var deviceName: String = "iPhone"
     @Published var connected = false
@@ -214,16 +310,52 @@ final class HubStore: ObservableObject {
     var clipForegroundActive = false
 
     static func normalizedBase(_ raw: String) -> URL? {
-        var a = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 去掉所有空白（粘贴地址常带空格/换行，URL(string:) 遇到会直接 nil）
+        var a = raw.filter { !$0.isWhitespace }
         if a.isEmpty { return nil }
-        if !a.hasPrefix("http://") && !a.hasPrefix("https://") { a = "http://" + a }
+        // scheme 大小写不敏感：填「HTTP://192.168.1.5:8765」不能拼成 http://HTTP://…
+        let lower = a.lowercased()
+        if !lower.hasPrefix("http://") && !lower.hasPrefix("https://") { a = "http://" + a }
         while a.hasSuffix("/") { a.removeLast() }
-        return URL(string: a)
+        guard let url = URL(string: a), url.host != nil else { return nil }
+        return url
     }
 
-    var baseURL: URL? { Self.normalizedBase(address) }
+    func savedAddress(for endpoint: HubEndpoint) -> String {
+        (endpoint == .lan ? address : remoteAddress)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 当前实际用的入口：优先上次连通的那个，它没填就用另一个
+    var currentEndpoint: HubEndpoint {
+        savedAddress(for: activeEndpoint).isEmpty ? activeEndpoint.other : activeEndpoint
+    }
+
+    var currentAddress: String { savedAddress(for: currentEndpoint) }
+
+    /// 设置页显示用，如「外网 100.64.0.1:8765」
+    var activeAddressDescription: String {
+        currentAddress.isEmpty ? "未填写" : "\(currentEndpoint.label) \(currentAddress)"
+    }
+
+    /// 两个入口按尝试顺序（局域网优先，家里走局域网更快），去掉没填的和重复的
+    var endpointCandidates: [HubEndpoint] {
+        var seen = Set<String>()
+        return [HubEndpoint.lan, .remote].filter { endpoint in
+            guard let base = Self.normalizedBase(savedAddress(for: endpoint)) else { return false }
+            return seen.insert(base.absoluteString).inserted
+        }
+    }
+
+    var baseURL: URL? { Self.normalizedBase(currentAddress) }
 
     var isPaired: Bool { baseURL != nil && !session.isEmpty }
+
+    /// 设置页手动切线路：切过去立刻检测，连不上会自动切到另一个
+    func useEndpoint(_ endpoint: HubEndpoint) {
+        activeEndpoint = endpoint
+        Task { await checkStatus(preferring: endpoint) }
+    }
 
     func showToast(_ text: String) {
         toast = text
@@ -235,8 +367,14 @@ final class HubStore: ObservableObject {
 
     private func request(_ path: String, method: String = "GET",
                          body: Data? = nil, contentType: String? = "application/json") throws -> URLRequest {
-        guard let base = baseURL, let url = URL(string: base.absoluteString + path) else {
-            throw HubError.message("请先在设置里填写中枢地址")
+        try request(path, endpoint: currentEndpoint, method: method, body: body, contentType: contentType)
+    }
+
+    private func request(_ path: String, endpoint: HubEndpoint, method: String = "GET",
+                         body: Data? = nil, contentType: String? = "application/json") throws -> URLRequest {
+        guard let base = Self.normalizedBase(savedAddress(for: endpoint)),
+              let url = URL(string: base.absoluteString + path) else {
+            throw HubError.message("请先在设置里填写局域网或外网地址")
         }
         var req = URLRequest(url: url)
         req.httpMethod = method
@@ -249,8 +387,56 @@ final class HubStore: ObservableObject {
         return req
     }
 
+    /// 发请求，当前入口连不上时自动换另一个入口重试一次。
+    /// 明确没连上的错误（连不上主机/找不到主机/DNS/无网络）任何请求都可安全重试；
+    /// 超时/断线时请求可能已到服务端，只重试 GET，POST 则切好线路让下一次请求走新入口，
+    /// 避免打字/点击被重复执行。
+    private func dataWithFailover(_ req: URLRequest) async throws -> (Data, URLResponse) {
+        do {
+            return try await URLSession.shared.data(for: req)
+        } catch let error as URLError {
+            let unreachable: [URLError.Code] = [.cannotConnectToHost, .cannotFindHost,
+                                                .dnsLookupFailed, .notConnectedToInternet]
+            let ambiguous: [URLError.Code] = [.timedOut, .networkConnectionLost]
+            let isGET = (req.httpMethod ?? "GET") == "GET"
+            guard unreachable.contains(error.code) || (ambiguous.contains(error.code) && isGET) else {
+                if ambiguous.contains(error.code), let other = failoverTarget(for: req) {
+                    activeEndpoint = other.endpoint
+                }
+                throw error
+            }
+            guard let target = failoverTarget(for: req) else { throw error }
+            var retry = req
+            retry.url = target.url
+            let result = try await URLSession.shared.data(for: retry)
+            if activeEndpoint != target.endpoint {
+                activeEndpoint = target.endpoint
+                showToast("已自动切换到\(target.endpoint.label)地址")
+            }
+            return result
+        }
+    }
+
+    /// 算出「另一个入口」的等价 URL：按请求 URL 匹配它走的是哪个入口，
+    /// 另一个没填或与当前相同则返回 nil（无可切换）。
+    private func failoverTarget(for req: URLRequest) -> (endpoint: HubEndpoint, url: URL)? {
+        guard let urlString = req.url?.absoluteString else { return nil }
+        for endpoint in [HubEndpoint.lan, .remote] {
+            guard let base = Self.normalizedBase(savedAddress(for: endpoint)),
+                  urlString.hasPrefix(base.absoluteString) else { continue }
+            let other = endpoint.other
+            guard let otherBase = Self.normalizedBase(savedAddress(for: other)),
+                  otherBase != base,
+                  let url = URL(string: otherBase.absoluteString
+                                + String(urlString.dropFirst(base.absoluteString.count)))
+            else { return nil }
+            return (other, url)
+        }
+        return nil
+    }
+
     private func send<T: Decodable>(_ req: URLRequest, as type: T.Type) async throws -> T {
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await dataWithFailover(req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if code == 401 { connected = false; throw HubError.message("会话失效，请重新配对") }
         if code >= 400 {
@@ -264,33 +450,55 @@ final class HubStore: ObservableObject {
         (try? JSONSerialization.data(withJSONObject: dict)) ?? Data()
     }
 
-    // 配对：地址 + 6 位配对码换会话
+    // 配对：地址 + 6 位配对码换会话。局域网连不上自动试外网地址，
+    // 这样在外面会话失效也能靠 Tailscale 重新配对。服务端明确回错
+    // （配对码不对等）不换地址重试，换了还是同一台中枢。
     func pair(code: String) async throws {
-        let req = try request("/api/pair", method: "POST",
-                              body: jsonBody(["code": code, "device_name": deviceName]))
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        guard status == 200,
-              let decoded = try? JSONDecoder().decode(PairResponse.self, from: data),
-              let s = decoded.session else {
-            let msg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
-            throw HubError.message(msg ?? "配对失败，检查地址和配对码")
+        let candidates = [HubEndpoint.lan, .remote].filter {
+            Self.normalizedBase(savedAddress(for: $0)) != nil
         }
-        session = s
-        connected = true
-        statusText = "已连接"
+        guard !candidates.isEmpty else {
+            throw HubError.message("请先在设置里填写局域网或外网地址")
+        }
+        var lastError: Error? = nil
+        for endpoint in candidates {
+            var req = try request("/api/pair", endpoint: endpoint, method: "POST",
+                                  body: jsonBody(["code": code, "device_name": deviceName]))
+            req.timeoutInterval = 8
+            do {
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                guard status == 200,
+                      let decoded = try? JSONDecoder().decode(PairResponse.self, from: data),
+                      let s = decoded.session else {
+                    let msg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
+                    throw HubError.message(msg ?? "配对失败，检查地址和配对码")
+                }
+                session = s
+                activeEndpoint = endpoint
+                connected = true
+                statusText = "已连接（\(endpoint.label)）"
+                return
+            } catch let error as HubError {
+                throw error
+            } catch {
+                lastError = error
+                continue
+            }
+        }
+        throw HubError.message("配对失败，局域网和外网地址都连不上：\(lastError?.localizedDescription ?? "检查地址")")
     }
 
     /// 用已存 session 探某个地址的 /api/status（不改保存的地址）。
     /// unauthorized=true 表示那台中枢应答了但 session 对不上（401）。
-    private func probeStatus(address candidate: String)
+    private func probeStatus(address candidate: String, timeout: TimeInterval = 5)
         async -> (ok: Bool, unauthorized: Bool, status: StatusResponse?) {
         guard let base = Self.normalizedBase(candidate),
               let url = URL(string: base.absoluteString + "/api/status") else {
             return (false, false, nil)
         }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 5
+        req.timeoutInterval = timeout
         if !session.isEmpty { req.setValue(session, forHTTPHeaderField: "X-Session") }
         do {
             let (data, resp) = try await URLSession.shared.data(for: req)
@@ -305,24 +513,49 @@ final class HubStore: ObservableObject {
         }
     }
 
-    private func applyConnected(_ st: StatusResponse?) {
+    private func applyConnected(_ st: StatusResponse?, endpoint: HubEndpoint? = nil) {
         connected = true
+        let via = endpoint.map { "（\($0.label)）" } ?? ""
         if let free = st?.disk_free_gb {
-            statusText = "已连接 · 剩余 \(String(format: "%.0f", free)) GB"
-        } else { statusText = "已连接" }
+            statusText = "已连接\(via) · 剩余 \(String(format: "%.0f", free)) GB"
+        } else { statusText = "已连接\(via)" }
     }
 
-    /// 启动/回前台/点重新检测时调用：先探保存的地址，连不上就自动
-    /// 在局域网里查找中枢（电脑 IP 变了的常见情况），找到且原
-    /// session 验证通过就更新地址直接重连，不用重新配对。
-    func checkStatus() async {
+    /// 启动/回前台/点重新检测时调用：先探局域网（家里走局域网更快），
+    /// 连不上自动切外网地址再探；两个都不通才在局域网里查找中枢
+    /// （电脑 IP 变了的常见情况），找到且原 session 验证通过就更新
+    /// 局域网地址直接重连，不用重新配对。preferring 是设置页手动
+    /// 切线路时指定的入口，优先探它。在外面（上次走外网）时局域网
+    /// 只快速探 2.5 秒，免得每次回前台都干等超时。
+    func checkStatus(preferring: HubEndpoint? = nil) async {
         guard isPaired else { connected = false; statusText = "未配对"; return }
         if !connected { statusText = "正在连接中枢…" }
-        let probe = await probeStatus(address: address)
-        if probe.ok { applyConnected(probe.status); return }
+        var sawUnauthorized = false
+        let ordered = preferring.map { [$0, $0.other] } ?? endpointCandidates
+        let candidates = ordered.filter { endpointCandidates.contains($0) }
+        for endpoint in candidates {
+            let quickLANProbe = endpoint == .lan && activeEndpoint == .remote && preferring == nil
+            let probe = await probeStatus(address: savedAddress(for: endpoint),
+                                          timeout: quickLANProbe ? 2.5 : 5)
+            if probe.ok {
+                if activeEndpoint != endpoint {
+                    showToast("已自动切换到\(endpoint.label)地址")
+                }
+                activeEndpoint = endpoint
+                applyConnected(probe.status, endpoint: endpoint)
+                return
+            }
+            if probe.unauthorized { sawUnauthorized = true }
+        }
         if await discoverAndReconnect(manual: false) { return }
         connected = false
-        statusText = "连不上中枢"
+        if sawUnauthorized {
+            statusText = "会话失效，请重新配对"
+        } else if candidates.count > 1 {
+            statusText = "连不上中枢（局域网和外网都试过了）"
+        } else {
+            statusText = "连不上中枢"
+        }
     }
 
     /// 自动查找中枢。manual=true 是用户点了「自动查找中枢」按钮；
@@ -349,6 +582,7 @@ final class HubStore: ObservableObject {
             if session.isEmpty {
                 // 还没配对：只把地址填好，等用户填配对码
                 address = hub.address
+                activeEndpoint = .lan
                 discoveryMessage = "已找到中枢 \(hub.host)，填配对码即可连接"
                 if manual { showToast("已找到中枢 \(hub.host)") }
                 return true
@@ -358,7 +592,8 @@ final class HubStore: ObservableObject {
             let probe = await probeStatus(address: hub.address)
             if probe.ok {
                 address = hub.address
-                applyConnected(probe.status)
+                activeEndpoint = .lan
+                applyConnected(probe.status, endpoint: .lan)
                 discoveryMessage = "已找到中枢 \(hub.host)，已自动重连"
                 showToast("已自动找到中枢 \(hub.host)")
                 clipboardForeground()
@@ -366,6 +601,7 @@ final class HubStore: ObservableObject {
             }
             if probe.unauthorized && manual {
                 address = hub.address
+                activeEndpoint = .lan
                 connected = false
                 statusText = "会话失效，请重新配对"
                 discoveryMessage = "找到中枢 \(hub.host)，但原来的配对已失效，请在下面重新配对"
@@ -391,33 +627,47 @@ final class HubStore: ObservableObject {
         statusText = "未配对"
     }
 
-    // MARK: 文件
+    // MARK: 文件（家庭共用文件夹，服务端共享空间）
+
+    /// 查询参数编码：保留路径分隔 /，其余特殊字符（& = + # 空格 中文）
+    /// 全部百分号编码，否则文件名带 &/+ 时服务端解析会截断/串位
+    static func queryEncode(_ value: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~/")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+    }
+
     func listFiles(path: String) async throws -> [FileItem] {
-        let q = path.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
-        let r: FilesResponse = try await send(try request("/api/files?path=\(q)"), as: FilesResponse.self)
+        let r: FilesResponse = try await send(
+            try request("/api/files?path=\(Self.queryEncode(path))"),
+            as: FilesResponse.self)
         return r.items
     }
 
     func upload(data: Data, name: String, folder: String) async throws {
-        let p = folder.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
-        let n = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? name
+        let p = Self.queryEncode(folder)
+        let n = Self.queryEncode(name)
         var req = try request("/api/upload?path=\(p)&name=\(n)", method: "POST",
                               body: data, contentType: "application/octet-stream")
         req.timeoutInterval = 300
-        let (_, resp) = try await URLSession.shared.data(for: req)
+        let (_, resp) = try await dataWithFailover(req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if code >= 400 { throw HubError.message("上传失败（HTTP \(code)）") }
     }
 
     func download(path: String) async throws -> URL {
-        let q = path.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
-        var req = try request("/api/download?path=\(q)")
+        var req = try request("/api/download?path=\(Self.queryEncode(path))")
         req.timeoutInterval = 300
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await dataWithFailover(req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if code >= 400 { throw HubError.message("下载失败（HTTP \(code)）") }
+        // 每次下载放独立目录：同名文件不互相覆盖，预览/分享拿到的必是新文件
         let name = (path as NSString).lastPathComponent
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("homehub-downloads")
+            .appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let tmp = dir.appendingPathComponent(name.isEmpty ? "文件" : name)
         try data.write(to: tmp, options: .atomic)
         return tmp
     }
@@ -432,7 +682,7 @@ final class HubStore: ObservableObject {
                                        body: jsonBody(["path": path])), as: PairResponse.self)
     }
 
-    // MARK: 打字 / 剪贴板 / 触控
+    // MARK: 打字 / 剪贴板
 
     // 打字 seq：服务端按设备名记最大 seq 并丢弃旧 seq（ops 与 send 共用
     // 同一计数空间），所以必须跨 App 重启单调递增。用当前 epoch 毫秒打底
@@ -498,42 +748,154 @@ final class HubStore: ObservableObject {
         return r.text ?? ""
     }
 
-    func touch(type: String, dx: Int = 0, dy: Int = 0, button: String = "left", key: String = "") {
-        Task {
-            let body = jsonBody(["type": type, "dx": dx, "dy": dy, "button": button, "key": key])
-            if let req = try? request("/api/touch", method: "POST", body: body) {
-                _ = try? await URLSession.shared.data(for: req)
-            }
-        }
-    }
-
     // MARK: 远程桌面（MJPEG 看屏 + 画面比例坐标 0-1 操作鼠标）
 
     /// MJPEG 流请求（multipart boundary=hubframe，每帧带 Content-Length）。
     /// 鉴权头 + session 查询参数双保险；timeoutInterval 是无数据超时，
     /// 帧流持续到达不会误杀，服务端单次连接最长 600 秒。
+    /// scale 固定两位小数（"1.00"/"0.75"/"0.50"）：服务端 parse::<f64> 都认，
+    /// 但 "\(1.0)" 这类插值格式随 Swift 版本可能变，写死格式最稳。
+    private func frameQuery(scale: Double, quality: Int) -> String {
+        let s = min(1.0, max(0.1, scale))
+        let q = min(95, max(20, quality))
+        return "scale=\(String(format: "%.2f", s))&quality=\(q)"
+    }
+
     func screenStreamRequest(fps: Int, scale: Double, quality: Int) throws -> URLRequest {
         let s = session.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? session
-        var req = try request("/api/screen/stream?fps=\(fps)&scale=\(scale)&quality=\(quality)&session=\(s)")
+        var req = try request("/api/screen/stream?fps=\(fps)&\(frameQuery(scale: scale, quality: quality))&session=\(s)")
         req.timeoutInterval = 20
         req.cachePolicy = .reloadIgnoringLocalCacheData
         return req
     }
 
-    /// 单帧拉取（iOS 轮询）：画面没变服务端回 204，返回 nil。
-    func screenFrame(scale: Double, quality: Int, etag: String?) async throws -> (Data, String?)? {
-        var req = try request("/api/screen/frame?scale=\(scale)&quality=\(quality)")
-        req.timeoutInterval = 10
-        req.cachePolicy = .reloadIgnoringLocalCacheData
-        if let etag = etag { req.setValue(etag, forHTTPHeaderField: "If-None-Match") }
-        let (data, resp) = try await URLSession.shared.data(for: req)
+    /// 单帧拉取（iOS 轮询）：画面没变服务端回 204（result.data 为 nil）。
+    /// 鉴权走 X-Session 头（request() 统一带，服务端认小写 x-session）；
+    /// 失败抛 ScreenFrameFailure，状态码/实际地址/原因齐全，界面直接显示。
+    func screenFrame(scale: Double, quality: Int, etag: String?) async throws -> ScreenFrameResult {
+        let req: URLRequest
+        do {
+            req = try request("/api/screen/frame?\(frameQuery(scale: scale, quality: quality))")
+        } catch {
+            throw ScreenFrameFailure(
+                statusCode: nil, requestURL: nil, shortReason: "没填地址",
+                message: "还没填中枢地址（或地址格式不对）：\(activeAddressDescription)。去「设置」填局域网/外网地址并配对。",
+                isFatal: true)
+        }
+        var frameReq = req
+        // 6 秒无数据算超时（原来 10 秒，自动切线路还要再等一轮，
+        // 黑屏干等太久；正常一帧局域网 <1 秒、外网也就几秒）
+        frameReq.timeoutInterval = 6
+        frameReq.cachePolicy = .reloadIgnoringLocalCacheData
+        if let etag = etag { frameReq.setValue(etag, forHTTPHeaderField: "If-None-Match") }
+        let sentURL = frameReq.url?.absoluteString
+
+        let data: Data
+        let resp: URLResponse
+        do {
+            (data, resp) = try await dataWithFailover(frameReq)
+        } catch let error as URLError {
+            throw Self.classifyFrameError(error, fallbackURL: sentURL)
+        }
         let http = resp as? HTTPURLResponse
         let code = http?.statusCode ?? 0
-        if code == 204 { return nil }
-        if code == 401 { connected = false; throw HubError.message("会话失效，请重新配对") }
-        if code == 501 { throw HubError.message("电脑没有图形桌面，无法看屏") }
-        if code >= 400 { throw HubError.message("画面连接失败（HTTP \(code)）") }
-        return (data, http?.value(forHTTPHeaderField: "ETag"))
+        // 实际命中的地址以响应 URL 为准（自动切线路后和发出时可能不同）
+        let hitURL = resp.url?.absoluteString ?? sentURL
+        let contentType = http?.value(forHTTPHeaderField: "Content-Type")
+
+        if code == 204 {
+            return ScreenFrameResult(data: nil, etag: etag, statusCode: 204,
+                                     requestURL: hitURL ?? "", byteCount: 0,
+                                     contentType: contentType)
+        }
+        if code == 200 {
+            if data.isEmpty {
+                throw ScreenFrameFailure(
+                    statusCode: 200, requestURL: hitURL, shortReason: "空画面",
+                    message: "服务端回了 200 但画面是 0 字节，电脑那边截屏可能卡住了。等几秒重试，或重启电脑上的中枢。",
+                    isFatal: false)
+            }
+            return ScreenFrameResult(data: data,
+                                     etag: http?.value(forHTTPHeaderField: "ETag"),
+                                     statusCode: 200, requestURL: hitURL ?? "",
+                                     byteCount: data.count, contentType: contentType)
+        }
+        // 非 200/204：把服务端 JSON 里的 error 原文带出来，别只报状态码
+        let serverMsg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
+        let suffix = serverMsg.map { "服务端说：\($0)" } ?? ""
+        switch code {
+        case 401:
+            connected = false
+            throw ScreenFrameFailure(
+                statusCode: 401, requestURL: hitURL, shortReason: "会话失效",
+                message: "会话失效（401）：配对已过期或电脑上的中枢重装过。去「设置」重新配对。\(suffix)",
+                isFatal: true)
+        case 501:
+            throw ScreenFrameFailure(
+                statusCode: 501, requestURL: hitURL, shortReason: "电脑无桌面",
+                message: "电脑没有图形桌面、截不了屏（501）：中枢要跑在已登录的桌面会话里（锁屏/远程桌面断开/无桌面系统都会这样）。\(suffix)",
+                isFatal: true)
+        case 403:
+            throw ScreenFrameFailure(
+                statusCode: 403, requestURL: hitURL, shortReason: "被拒绝",
+                message: "被中枢拒绝（403）：多半是远程访问开关关了、只允许局域网。回家连同一 Wi-Fi，或在电脑中枢里打开远程访问。\(suffix)",
+                isFatal: true)
+        case 404:
+            throw ScreenFrameFailure(
+                statusCode: 404, requestURL: hitURL, shortReason: "接口不存在",
+                message: "中枢没有看屏接口（404）：电脑上的中枢版本太旧，或这个地址不是家庭中枢。升级电脑端中枢。\(suffix)",
+                isFatal: true)
+        default:
+            throw ScreenFrameFailure(
+                statusCode: code, requestURL: hitURL, shortReason: "HTTP \(code)",
+                message: "画面请求失败（HTTP \(code)）。\(suffix)",
+                isFatal: false)
+        }
+    }
+
+    /// 没拿到 HTTP 响应的失败分类：超时/连不上/地址错/没网分别说清；
+    /// 取消（切 Tab/手动停止）转 CancellationError，上层不计失败、不报错。
+    private static func classifyFrameError(_ error: URLError,
+                                           fallbackURL: String?) -> Error {
+        if error.code == .cancelled { return CancellationError() }
+        let url = (error.userInfo[NSURLErrorFailingURLStringErrorKey] as? String)
+            ?? fallbackURL
+        let host = url.flatMap { URL(string: $0)?.host } ?? "中枢"
+        switch error.code {
+        case .timedOut:
+            return ScreenFrameFailure(
+                statusCode: nil, requestURL: url, shortReason: "连接超时",
+                message: "连接超时：\(host) 6 秒没回应。电脑关机/休眠、中枢没启动，或不在同一网络（出门要开 Tailscale 并填外网地址）。",
+                isFatal: false)
+        case .cannotConnectToHost:
+            return ScreenFrameFailure(
+                statusCode: nil, requestURL: url, shortReason: "连不上主机",
+                message: "连不上 \(host)：地址能到但端口没人应答，电脑上的中枢多半没启动，或端口填错了。",
+                isFatal: false)
+        case .cannotFindHost, .dnsLookupFailed:
+            return ScreenFrameFailure(
+                statusCode: nil, requestURL: url, shortReason: "地址解析不了",
+                message: "地址解析不了：\(host) 这个名字查不到。检查设置里的地址拼写，或直接填 IP。",
+                isFatal: false)
+        case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed:
+            return ScreenFrameFailure(
+                statusCode: nil, requestURL: url, shortReason: "手机没网",
+                message: "手机当前没网或网络断了（\(error.localizedDescription)）。连上 Wi-Fi/蜂窝数据再试。",
+                isFatal: false)
+        case .secureConnectionFailed, .serverCertificateUntrusted,
+             .serverCertificateHasBadDate, .serverCertificateNotYetValid,
+             .serverCertificateHasUnknownRoot:
+            return ScreenFrameFailure(
+                statusCode: nil, requestURL: url, shortReason: "证书问题",
+                message: "HTTPS 证书校验不过：中枢一般走 http，检查地址是不是误填了 https。",
+                isFatal: true)
+        default:
+            return ScreenFrameFailure(
+                statusCode: nil, requestURL: url,
+                shortReason: "连接失败",
+                message: "连接失败：\(error.localizedDescription)（URLError \(error.code.rawValue)）",
+                isFatal: false)
+        }
     }
 
     func screenClick(x: Double, y: Double, button: String, isDouble: Bool) async throws {
@@ -556,6 +918,63 @@ final class HubStore: ObservableObject {
                               body: jsonBody(["x": x, "y": y, "dy": dy]))
         req.timeoutInterval = 5
         _ = try await send(req, as: PairResponse.self)
+    }
+
+    // MARK: 远程桌面真拖拽（按下/移动/松开，字段 x,y,button 同 click）
+
+    /// 按下鼠标键（POST /api/screen/down；旧服务端无此接口会抛错，
+    /// RemoteView 据此降级 click/drag）
+    func screenDown(x: Double, y: Double, button: String = "left") async throws {
+        var req = try request("/api/screen/down", method: "POST",
+                              body: jsonBody(["x": x, "y": y, "button": button]))
+        req.timeoutInterval = 5
+        _ = try await send(req, as: PairResponse.self)
+    }
+
+    /// 松开鼠标键（POST /api/screen/up）
+    func screenUp(x: Double, y: Double, button: String = "left") async throws {
+        var req = try request("/api/screen/up", method: "POST",
+                              body: jsonBody(["x": x, "y": y, "button": button]))
+        req.timeoutInterval = 5
+        _ = try await send(req, as: PairResponse.self)
+    }
+
+    /// 按住移动（POST /api/screen/move；button 表示当前按住的键）
+    func screenMove(x: Double, y: Double, button: String = "left") async throws {
+        var req = try request("/api/screen/move", method: "POST",
+                              body: jsonBody(["x": x, "y": y, "button": button]))
+        req.timeoutInterval = 5
+        _ = try await send(req, as: PairResponse.self)
+    }
+
+    // MARK: 电源 / 电脑截屏 / 电脑状态（远程桌面页用）
+
+    /// 电源动作 lock/sleep/shutdown/restart，返回服务端说明；没执行抛错
+    func powerAction(_ action: String) async throws -> String {
+        var req = try request("/api/power", method: "POST",
+                              body: jsonBody(["action": action]))
+        req.timeoutInterval = 10
+        let r: PowerResponse = try await send(req, as: PowerResponse.self)
+        if r.executed == false {
+            throw HubError.message(r.note ?? "电源操作没执行")
+        }
+        return r.note ?? "已执行"
+    }
+
+    /// 截取电脑屏幕并保存到共享空间「照片」，返回保存路径
+    func saveScreenshot() async throws -> String {
+        var req = try request("/api/screenshot", method: "POST",
+                              body: jsonBody(["save": true]))
+        req.timeoutInterval = 15
+        let r: ScreenshotResponse = try await send(req, as: ScreenshotResponse.self)
+        return r.path ?? "共享空间「照片」"
+    }
+
+    /// 电脑状态（CPU/内存/磁盘），远程页缩小成一行显示
+    func fetchSystemStatus() async throws -> SystemStatusResponse {
+        var req = try request("/api/system")
+        req.timeoutInterval = 5
+        return try await send(req, as: SystemStatusResponse.self)
     }
 
     // MARK: 电视 / 设备
@@ -591,10 +1010,44 @@ final class HubStore: ObservableObject {
                            as: PairResponse.self)
     }
 
-    func deviceAction(deviceId: String, action: String) async throws {
+    func deviceAction(deviceId: String, action: String, value: Int = 0) async throws {
         _ = try await send(try request("/api/control/action", method: "POST",
-                                       body: jsonBody(["device_id": deviceId, "action": action])),
+                                       body: jsonBody(["device_id": deviceId,
+                                                       "action": action,
+                                                       "value": value])),
                            as: PairResponse.self)
+    }
+
+    /// 添加可控设备（manual 只记状态 / http webhook / dlna 电视地址）
+    func addControlDevice(name: String, type: String, control: String,
+                          address: String) async throws {
+        _ = try await send(try request("/api/control/devices", method: "POST",
+                                       body: jsonBody(["name": name, "type": type,
+                                                       "control": control,
+                                                       "address": address])),
+                           as: PairResponse.self)
+    }
+
+    func deleteControlDevice(deviceId: String) async throws {
+        _ = try await send(try request("/api/control/devices/delete", method: "POST",
+                                       body: jsonBody(["id": deviceId])),
+                           as: PairResponse.self)
+    }
+
+    /// 局域网全部设备 + 已配对设备（refresh=true 立即重扫，约数秒）
+    func lanDevices(refresh: Bool = false) async throws -> LanDevicesResponse {
+        var req = try request("/api/lan/devices" + (refresh ? "?refresh=1" : ""))
+        req.timeoutInterval = refresh ? 60 : 30
+        return try await send(req, as: LanDevicesResponse.self)
+    }
+
+    /// Wake-on-LAN 唤醒（经中枢广播；目标需插网线且开启 WoL）
+    func wake(mac: String) async throws -> String {
+        let r: PowerResponse = try await send(
+            try request("/api/power", method: "POST",
+                        body: jsonBody(["action": "wake", "mac": mac])),
+            as: PowerResponse.self)
+        return r.note ?? "唤醒包已发出"
     }
 }
 
