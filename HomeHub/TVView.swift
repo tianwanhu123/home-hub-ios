@@ -52,16 +52,13 @@ struct HomeDevicesView: View {
                                   subtitle: computerSubtitle,
                                   online: store.connected)
                     }
-                    NavigationLink {
-                        PhoneDeviceView()
-                    } label: {
-                        deviceRow(icon: "iphone", color: .indigo,
-                                  title: "本机手机 · \(store.deviceName)",
-                                  subtitle: store.connected
-                                      ? "已连中枢 · \(store.activeAddressDescription)"
-                                      : "未连接",
-                                  online: store.connected)
-                    }
+                    // 本机手机只显示状态，不再跳页（避免与电脑/设置重复入口）
+                    deviceRow(icon: "iphone", color: .indigo,
+                              title: "本机手机 · \(store.deviceName)",
+                              subtitle: store.connected
+                                  ? "已连中枢 · \(store.activeAddressDescription)"
+                                  : "未连接",
+                              online: store.connected)
                 }
 
                 Section("电视") {
@@ -420,13 +417,6 @@ struct ComputerDeviceView: View {
                 }
             }
 
-            Section {
-                NavigationLink {
-                    HubConnectionSettingsView()
-                } label: {
-                    Label("中枢连接设置（局域网/外网地址）", systemImage: "house.fill")
-                }
-            }
         }
         .navigationTitle("电脑（中枢）")
         .navigationBarTitleDisplayMode(.inline)
@@ -478,46 +468,6 @@ struct ComputerDeviceView: View {
             do { store.showToast(try await store.powerAction(action)) }
             catch { self.error = error.localizedDescription }
         }
-    }
-}
-
-// MARK: - 二级页：本机手机
-
-struct PhoneDeviceView: View {
-    @EnvironmentObject var store: HubStore
-
-    var body: some View {
-        Form {
-            Section("本机") {
-                LabeledContent("设备名称") {
-                    TextField("设备名称", text: $store.deviceName)
-                        .multilineTextAlignment(.trailing)
-                }
-                HStack(spacing: 8) {
-                    Circle().fill(store.connected ? .green : .orange)
-                        .frame(width: 9, height: 9)
-                    Text(store.statusText)
-                    Spacer()
-                    Text(store.activeAddressDescription)
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                }
-            }
-            Section("同步") {
-                Toggle("剪贴板自动同步", isOn: $store.clipAutoSync)
-                NavigationLink {
-                    ClipboardView()
-                } label: {
-                    Label("剪贴板（开关与内容）", systemImage: "doc.on.clipboard.fill")
-                }
-                NavigationLink {
-                    HubConnectionSettingsView()
-                } label: {
-                    Label("中枢连接设置", systemImage: "house.fill")
-                }
-            }
-        }
-        .navigationTitle("本机手机")
-        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
