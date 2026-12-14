@@ -7,7 +7,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -60,6 +60,8 @@ jobs:
           APP=$(find build -name 'HomeHub.app' -type d | head -1)
           echo "App: $APP"
           ls -lh "$APP/HomeHub"
+          # 分享扩展必须随 .app 一起打包（PlugIns/ShareExtension.appex）
+          ls -R "$APP/PlugIns" || echo "警告：.app 里没有 PlugIns，分享扩展没打进去"
           mkdir -p Payload
           cp -R "$APP" Payload/
           zip -qry HomeHub-unsigned.ipa Payload
