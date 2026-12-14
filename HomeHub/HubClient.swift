@@ -16,6 +16,19 @@ struct FilesResponse: Decodable {
     var items: [FileItem]
 }
 
+/// 共享根（GET /api/shares）：main = 共享空间，s0/s1… = 电脑上额外共享的文件夹
+struct ShareRoot: Identifiable, Decodable, Equatable {
+    var id: String
+    var name: String
+    var path: String?
+    static let main = ShareRoot(id: "main", name: "共享空间", path: nil)
+}
+
+struct SharesResponse: Decodable {
+    var ok: Bool?
+    var shares: [ShareRoot]
+}
+
 struct PairResponse: Decodable {
     var ok: Bool
     var session: String?
@@ -352,6 +365,17 @@ final class HubStore: ObservableObject {
         for key in ["hub_remote_address", "hub_auth", "hub_username"] {
             UserDefaults.standard.removeObject(forKey: key)
         }
+        syncShareExtensionConfig()
+    }
+
+    /// App Group：把局域网地址+会话同步给系统分享扩展（扩展进程跑不了
+    /// 主 App 的 Tailscale 代理，只能直连局域网地址）。地址/session
+    /// 变化处都要调：init、配对成功、checkStatus 连通、自动发现改地址、解除配对。
+    static let appGroupId = "group.cc.homehub.app"
+    func syncShareExtensionConfig() {
+        guard let group = UserDefaults(suiteName: Self.appGroupId) else { return }
+        group.set(address, forKey: "hub_address")
+        group.set(session, forKey: "hub_session")
     }
 
     static func normalizedBase(_ raw: String) -> URL? {
@@ -533,6 +557,7 @@ final class HubStore: ObservableObject {
                     throw HubError.message(msg ?? "配对失败，检查地址和配对码")
                 }
                 session = s
+                syncShareExtensionConfig()
                 activeEndpoint = endpoint
                 connected = true
                 statusText = "已连接（\(endpoint.label)）"
@@ -573,6 +598,7 @@ final class HubStore: ObservableObject {
 
     private func applyConnected(_ st: StatusResponse?, endpoint: HubEndpoint? = nil) {
         connected = true
+        syncShareExtensionConfig()
         let via = endpoint.map { "（\($0.label)）" } ?? ""
         if let free = st?.disk_free_gb {
             statusText = "已连接\(via) · 剩余 \(String(format: "%.0f", free)) GB"
@@ -654,6 +680,7 @@ final class HubStore: ObservableObject {
             if !isPaired {
                 // 还没配对：只把地址填好，等用户填配对码
                 address = hub.address
+                syncShareExtensionConfig()
                 activeEndpoint = .lan
                 discoveryMessage = "已找到中枢 \(hub.host)，填配对码即可连接"
                 if manual { showToast("已找到中枢 \(hub.host)") }
@@ -673,6 +700,7 @@ final class HubStore: ObservableObject {
             }
             if probe.unauthorized && manual {
                 address = hub.address
+                syncShareExtensionConfig()
                 activeEndpoint = .lan
                 connected = false
                 statusText = authFailureMessage
@@ -695,6 +723,7 @@ final class HubStore: ObservableObject {
 
     func unpair() {
         session = ""
+        syncShareExtensionConfig()
         connected = false
         statusText = "未配对"
         stopClipboardSync()
@@ -710,26 +739,48 @@ final class HubStore: ObservableObject {
         return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
     }
 
-    func listFiles(path: String) async throws -> [FileItem] {
+    /// 共享根列表（GET /api/shares）：main 恒在，额外共享是电脑上
+    /// 另加的文件夹。旧版桌面端没有此接口会抛错，调用方保留只有 main。
+    func listShares() async throws -> [ShareRoot] {
+        let r: SharesResponse = try await send(try request("/api/shares"),
+                                               as: SharesResponse.self)
+        return r.shares.isEmpty ? [.main] : r.shares
+    }
+
+    /// root 缺省 main 时不带参数，兼容旧版桌面端；额外共享才带 root=
+    private func rootQuery(_ root: String) -> String {
+        root == ShareRoot.main.id ? "" : "&root=\(Self.queryEncode(root))"
+    }
+
+    func listFiles(path: String, root: String = "main") async throws -> [FileItem] {
         let r: FilesResponse = try await send(
-            try request("/api/files?path=\(Self.queryEncode(path))"),
+            try request("/api/files?path=\(Self.queryEncode(path))\(rootQuery(root))"),
             as: FilesResponse.self)
         return r.items
     }
 
-    func upload(data: Data, name: String, folder: String) async throws {
+    func upload(data: Data, name: String, folder: String,
+                root: String = "main") async throws {
         let p = Self.queryEncode(folder)
         let n = Self.queryEncode(name)
-        var req = try request("/api/upload?path=\(p)&name=\(n)", method: "POST",
-                              body: data, contentType: "application/octet-stream")
+        var req = try request("/api/upload?path=\(p)&name=\(n)\(rootQuery(root))",
+                              method: "POST", body: data,
+                              contentType: "application/octet-stream")
         req.timeoutInterval = 300
         let (_, resp) = try await dataWithFailover(req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        if code == 401 { connected = false; throw HubError.message(authFailureMessage) }
         if code >= 400 { throw HubError.message("上传失败（HTTP \(code)）") }
+        markConnected()
     }
 
-    func download(path: String) async throws -> URL {
-        var req = try request("/api/download?path=\(Self.queryEncode(path))")
+    /// 直传电脑桌面（服务端 path=__desktop__ 特例，不进共享空间）
+    func uploadToDesktop(data: Data, name: String) async throws {
+        try await upload(data: data, name: name, folder: "__desktop__")
+    }
+
+    func download(path: String, root: String = "main") async throws -> URL {
+        var req = try request("/api/download?path=\(Self.queryEncode(path))\(rootQuery(root))")
         req.timeoutInterval = 300
         let (data, resp) = try await dataWithFailover(req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -745,14 +796,18 @@ final class HubStore: ObservableObject {
         return tmp
     }
 
-    func delete(path: String) async throws {
+    func delete(path: String, root: String = "main") async throws {
+        var body: [String: Any] = ["path": path]
+        if root != ShareRoot.main.id { body["root"] = root }
         _ = try await send(try request("/api/delete", method: "POST",
-                                       body: jsonBody(["path": path])), as: PairResponse.self)
+                                       body: jsonBody(body)), as: PairResponse.self)
     }
 
-    func mkdir(path: String) async throws {
+    func mkdir(path: String, root: String = "main") async throws {
+        var body: [String: Any] = ["path": path]
+        if root != ShareRoot.main.id { body["root"] = root }
         _ = try await send(try request("/api/mkdir", method: "POST",
-                                       body: jsonBody(["path": path])), as: PairResponse.self)
+                                       body: jsonBody(body)), as: PairResponse.self)
     }
 
     // MARK: 打字 / 剪贴板
