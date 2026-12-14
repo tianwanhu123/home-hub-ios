@@ -42,23 +42,23 @@ extension KeyedDecodingContainer {
     /// 按候选键名依次找，第一个能解出来的为准
     func flexString(_ keys: [Key]) -> String? {
         for key in keys {
-            if let v = try? decodeIfPresent(String.self, forKey: key), let v, !v.isEmpty { return v }
-            if let v = try? decodeIfPresent(Int64.self, forKey: key), let v { return String(v) }
+            if let v = try? decodeIfPresent(String.self, forKey: key), !v.isEmpty { return v }
+            if let v = try? decodeIfPresent(Int64.self, forKey: key) { return String(v) }
         }
         return nil
     }
     func flexInt64(_ keys: [Key]) -> Int64? {
         for key in keys {
-            if let v = try? decodeIfPresent(Int64.self, forKey: key), let v { return v }
-            if let v = try? decodeIfPresent(String.self, forKey: key), let v, let n = Int64(v) { return n }
-            if let v = try? decodeIfPresent(Double.self, forKey: key), let v { return Int64(v) }
+            if let v = try? decodeIfPresent(Int64.self, forKey: key) { return v }
+            if let v = try? decodeIfPresent(String.self, forKey: key), let n = Int64(v) { return n }
+            if let v = try? decodeIfPresent(Double.self, forKey: key) { return Int64(v) }
         }
         return nil
     }
     func flexBool(_ keys: [Key]) -> Bool? {
         for key in keys {
-            if let v = try? decodeIfPresent(Bool.self, forKey: key), let v { return v }
-            if let v = try? decodeIfPresent(Int.self, forKey: key), let v { return v != 0 }
+            if let v = try? decodeIfPresent(Bool.self, forKey: key) { return v }
+            if let v = try? decodeIfPresent(Int.self, forKey: key) { return v != 0 }
         }
         return nil
     }
@@ -69,10 +69,10 @@ extension KeyedDecodingContainer {
     /// 时间戳：秒/毫秒都认，统一成 Date
     func flexDate(_ keys: [Key]) -> Date? {
         for key in keys {
-            if let v = try? decodeIfPresent(Double.self, forKey: key), let v, v > 0 {
+            if let v = try? decodeIfPresent(Double.self, forKey: key), v > 0 {
                 return Date(timeIntervalSince1970: v > 10_000_000_000 ? v / 1000 : v)
             }
-            if let v = try? decodeIfPresent(String.self, forKey: key), let v,
+            if let v = try? decodeIfPresent(String.self, forKey: key),
                let d = ISO8601DateFormatter().date(from: v) { return d }
         }
         return nil
