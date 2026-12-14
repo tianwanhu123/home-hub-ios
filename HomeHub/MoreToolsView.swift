@@ -3,7 +3,7 @@ import UIKit
 
 // MARK: - 更多工具（二级页，不占主界面 Tab）
 //
-// 最近发送 / 桌面便签 / 快捷短语 / 二维码互通都收在这里。
+// 语音视频通话 / 最近发送 / 桌面便签 / 快捷短语 / 二维码互通都收在这里。
 // 共享页以文件列表为主，只在根目录文件列表下方留一行「更多工具」
 // 入口，点进去才是二级页，不在共享页铺四行工具。
 // 打字本身在远程页底部打字栏；短语/最近发送点按整段直发到电脑光标处
@@ -27,6 +27,11 @@ struct MoreToolsSection: View {
 struct MoreToolsView: View {
     var body: some View {
         List {
+            NavigationLink {
+                CallView()
+            } label: {
+                Label("语音视频通话", systemImage: "video.fill")
+            }
             NavigationLink {
                 RecentSentView()
             } label: {
