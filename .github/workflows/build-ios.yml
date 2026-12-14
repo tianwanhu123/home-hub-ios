@@ -32,7 +32,7 @@ jobs:
           gomobile init
           mkdir -p Frameworks
           cd tsnet
-          gomobile bind -target=ios -iosversion=16.0 \
+          gomobile bind -target=ios/arm64 -iosversion=16.0 \
             -ldflags="-s -w" \
             -o ../Frameworks/Tsbridge.xcframework ./tsbridge
           cd ..
