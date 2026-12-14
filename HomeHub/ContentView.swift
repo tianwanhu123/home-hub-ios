@@ -31,24 +31,31 @@ extension View {
     }
 }
 
-// 底部 Tab：远程 / 共享 / 家庭设备 / 设置。
-// 剪贴板不占 Tab，收进「设置 → 剪贴板」二级页（开关+内容列表）。
+// 底部 Tab：聊天 / 远程 / 共享 / 家庭设备 / 设置。
+// 聊天放第一位、默认打开页（微信习惯，家人打开先看聊天）；
+// 远程打字在第二位。剪贴板不占 Tab，收进「设置 → 剪贴板」二级页。
 enum HubTab {
-    case remote, files, devices, settings
+    case chat, remote, files, devices, settings
 }
 
 struct ContentView: View {
     @EnvironmentObject var store: HubStore
+    @StateObject private var chat = ChatStore()
     @ObservedObject private var tailscale = TailscaleBridge.shared
     @Environment(\.scenePhase) private var scenePhase
-    // 默认落共享页（首页）；打字统一进远程页底部打字栏，不再有单独打字页
-    @State private var selectedTab: HubTab = .files
+    // 默认落聊天页；打字统一进远程页底部打字栏，不再有单独打字页
+    @State private var selectedTab: HubTab = .chat
 
     var body: some View {
         Group {
             if store.isPaired {
                 TabView(selection: $selectedTab) {
-                    // 远程桌面放最前面，最显眼；打字也在远程页里（底部打字栏）
+                    // 聊天第一位，未读总数挂 Tab 红点（微信同款）
+                    ChatListView()
+                        .tabItem { Label("聊天", systemImage: "bubble.left.and.bubble.right.fill") }
+                        .badge(chat.totalUnread > 0 ? chat.totalUnread : 0)
+                        .tag(HubTab.chat)
+                    // 远程桌面第二位；打字也在远程页里（底部打字栏）
                     RemoteView(onExit: { selectedTab = .files })
                         .tabItem { Label("远程", systemImage: "display") }
                         .tag(HubTab.remote)
@@ -80,10 +87,32 @@ struct ContentView: View {
             }
         }
         .animation(.easeInOut(duration: 0.25), value: store.toast)
+        .environmentObject(chat)
+        // 来电全屏（哪个 Tab 都弹）；接听后转通话页，关掉即挂断信令
+        .fullScreenCover(item: $chat.incomingCall) { event in
+            IncomingCallView(event: event)
+                .environmentObject(chat)
+        }
+        .fullScreenCover(item: $chat.activeCall, onDismiss: {
+            chat.hangupActiveCall()
+        }) { call in
+            NavigationStack {
+                CallView(convId: call.convId, video: call.video,
+                         callTitle: call.title)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("挂断") { chat.hangupActiveCall() }
+                        }
+                    }
+            }
+            .environmentObject(store)
+        }
         .task {
             tailscale.startIfNeeded()
+            chat.attach(hub: store)
             await store.checkStatus()
             store.clipboardForeground()
+            chat.start()
         }
         .onChange(of: tailscale.isRunning) { running in
             // Tailscale 刚登录成功：立刻检测，外网线路马上可用
@@ -97,9 +126,14 @@ struct ContentView: View {
                 tailscale.recoverOnForeground()
                 Task { await store.checkStatus() }
                 store.clipboardForeground()
+                // 聊天长轮询回前台立刻重挂（离线消息在中枢等着，打开补全；
+                // iPhone 无推送证书，后台不弹通知——设计文档已说明）
+                chat.attach(hub: store)
+                chat.start()
             } else if phase == .background {
                 tailscale.noteBackground()
                 store.clipboardBackground()
+                chat.stop()
             }
         }
     }
